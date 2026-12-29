@@ -1,0 +1,256 @@
+import Foundation
+import Logging
+import PostgresNIO
+import Synchronization
+
+public final class TodoStore: Sendable {
+    public static let undoWindow: TimeInterval = 10
+
+    private struct Pool {
+        let client: PostgresClient
+        let runner: Task<Void, Never>
+
+        init(_ configuration: PostgresClient.Configuration, _ logger: Logger) {
+            let client = PostgresClient(configuration: configuration, backgroundLogger: logger)
+            self.client = client
+            self.runner = Task.detached { await client.run() }
+        }
+    }
+
+    private let pool: Mutex<Pool>
+    private let configuration: PostgresClient.Configuration
+    private let logger: Logger
+    private let timeout: Duration
+
+    public init(
+        socketPath: String,
+        database: String,
+        username: String = NSUserName(),
+        timeout: Duration = .seconds(3)
+    ) {
+        var logger = Logger(label: "todobar.store")
+        logger.logLevel = .critical
+        var configuration = PostgresClient.Configuration(
+            unixSocketPath: socketPath, username: username, password: nil, database: database)
+        configuration.options.connectTimeout = .seconds(2)
+        configuration.options.maximumConnections = 2
+        let serverLimit = Int((timeout / .milliseconds(1)) * 0.8)
+        configuration.options.additionalStartupParameters = [("statement_timeout", "\(serverLimit)")]
+        self.configuration = configuration
+        self.logger = logger
+        self.timeout = timeout
+        self.pool = Mutex(Pool(configuration, logger))
+    }
+
+    public func close() async {
+        let runner = pool.withLock { $0.runner }
+        runner.cancel()
+        await runner.value
+    }
+
+    public func migrate() async throws {
+        do {
+            try await applyMigrations()
+        } catch let error as PostgresTransactionError {
+            throw error.closureError ?? error
+        }
+    }
+
+    private func applyMigrations() async throws {
+        let logger = self.logger
+        try await bounded { client in
+            try await client.withTransaction(logger: logger) { connection in
+                try await connection.query("select pg_advisory_xact_lock(740021)", logger: logger)
+                try await connection.query(
+                    """
+                    create table if not exists schema_migrations (
+                      version integer primary key, applied_at timestamptz not null default now())
+                    """, logger: logger)
+                var version = 0
+                let rows = try await connection.query(
+                    "select coalesce(max(version), 0) from schema_migrations", logger: logger)
+                for try await found in rows.decode(Int.self) { version = found }
+                let supported = Migrations.all.count
+                guard version <= supported else {
+                    throw StoreError.newerDatabase(found: version, supported: supported)
+                }
+                for next in version..<supported {
+                    for statement in Migrations.all[next] {
+                        try await connection.query(PostgresQuery(unsafeSQL: statement), logger: logger)
+                    }
+                    try await connection.query(
+                        "insert into schema_migrations (version) values (\(next + 1))", logger: logger)
+                }
+            }
+        }
+    }
+
+    public func load(now: Date = .now, calendar: Calendar = .current) async throws -> Snapshot {
+        let today = calendar.startOfDay(for: now)
+        let logger = self.logger
+        return try await bounded { client in
+            var snapshot = Snapshot()
+            let rows = try await client.query(
+                """
+                select id, source, title, status, snoozed_until, created_at, closed_at
+                from todos
+                where status in ('open', 'snoozed', 'removed')
+                   or (status = 'done' and closed_at >= \(today))
+                order by created_at, id
+                """, logger: logger)
+            for try await row in rows.decode(
+                (UUID, String, String, String, Date?, Date, Date?).self) {
+                guard let source = Source(rawValue: row.1), let status = Status(rawValue: row.3) else {
+                    throw StoreError.unreadable("todo \(row.0)")
+                }
+                snapshot.todos.append(Todo(
+                    id: row.0, source: source, title: row.2, status: status,
+                    snoozedUntil: row.4, createdAt: row.5, closedAt: row.6))
+            }
+            let pending = try await client.query(
+                """
+                select p.todo_id, t.status, p.expires_at
+                from pending_actions p join todos t on t.id = p.todo_id
+                where p.expires_at > \(now)
+                order by p.expires_at desc limit 1
+                """, logger: logger)
+            for try await row in pending.decode((UUID, String, Date).self) {
+                guard let status = Status(rawValue: row.1) else {
+                    throw StoreError.unreadable("pending action \(row.0)")
+                }
+                snapshot.pending = PendingAction(todoID: row.0, status: status, expiresAt: row.2)
+            }
+            return snapshot
+        }
+    }
+
+    public func add(_ title: String, id: UUID = UUID(), now: Date = .now) async throws {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        try await run(
+            """
+            insert into todos (id, source, title, created_at)
+            values (\(id), 'mine', \(clean), \(now))
+            on conflict (id) do nothing
+            """)
+    }
+
+    @discardableResult
+    public func complete(_ id: UUID, now: Date = .now) async throws -> Bool {
+        try await change(id, to: .done, until: nil, now: now)
+    }
+
+    @discardableResult
+    public func remove(_ id: UUID, now: Date = .now) async throws -> Bool {
+        try await change(id, to: .removed, until: nil, now: now)
+    }
+
+    @discardableResult
+    public func snooze(_ id: UUID, until: Date, now: Date = .now) async throws -> Bool {
+        try await change(id, to: .snoozed, until: until, now: now)
+    }
+
+    @discardableResult
+    public func reopen(_ id: UUID, now: Date = .now) async throws -> Bool {
+        try await change(id, to: .open, until: nil, now: now)
+    }
+
+    @discardableResult
+    public func undo(_ id: UUID) async throws -> Bool {
+        try await run(
+            """
+            with undone as (delete from pending_actions where todo_id = \(id) returning *)
+            update todos t
+            set status = u.previous_status,
+                snoozed_until = u.previous_snoozed_until,
+                closed_at = u.previous_closed_at
+            from undone u where t.id = u.todo_id
+            returning t.id
+            """)
+    }
+
+    public func settle(now: Date = .now) async throws {
+        try await run("delete from pending_actions where expires_at <= \(now)")
+        try await run(
+            """
+            update todos set status = 'open', snoozed_until = null
+            where status = 'snoozed' and snoozed_until <= \(now)
+              and not exists (select 1 from pending_actions p where p.todo_id = todos.id)
+            """)
+        let old = now.addingTimeInterval(-30 * 86400)
+        try await run("delete from todos where status = 'removed' and source = 'mine' and closed_at < \(old)")
+    }
+
+    private func change(_ id: UUID, to status: Status, until: Date?, now: Date) async throws -> Bool {
+        let closed: Date? = status == .done || status == .removed ? now : nil
+        let expires = now.addingTimeInterval(Self.undoWindow)
+        return try await run(
+            """
+            with old as (
+              select * from todos where id = \(id) and status <> \(status.rawValue) for update
+            ), saved as (
+              insert into pending_actions
+                (todo_id, previous_status, previous_snoozed_until, previous_closed_at, expires_at)
+              select id, status, snoozed_until, closed_at, \(expires) from old
+              on conflict (todo_id) do update
+              set previous_status = excluded.previous_status,
+                  previous_snoozed_until = excluded.previous_snoozed_until,
+                  previous_closed_at = excluded.previous_closed_at,
+                  expires_at = excluded.expires_at
+            )
+            update todos t
+            set status = \(status.rawValue), snoozed_until = \(until), closed_at = \(closed)
+            from old where t.id = old.id
+            returning t.id
+            """)
+    }
+
+    @discardableResult
+    private func run(_ query: PostgresQuery) async throws -> Bool {
+        let logger = self.logger
+        return try await bounded { client in
+            var changed = false
+            for try await _ in try await client.query(query, logger: logger) { changed = true }
+            return changed
+        }
+    }
+
+    private func bounded<Value: Sendable>(
+        _ work: @escaping @Sendable (PostgresClient) async throws -> Value
+    ) async throws -> Value {
+        let client = pool.withLock { $0.client }
+        let timeout = self.timeout
+        let (results, continuation) = AsyncThrowingStream.makeStream(of: Value.self)
+        let worker = Task {
+            do {
+                continuation.yield(try await work(client))
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        let timer = Task {
+            try await Task.sleep(for: timeout)
+            continuation.finish(throwing: StoreError.timedOut)
+        }
+        defer {
+            worker.cancel()
+            timer.cancel()
+        }
+        do {
+            for try await value in results { return value }
+        } catch StoreError.timedOut {
+            replacePool(of: client)
+            throw StoreError.timedOut
+        }
+        throw CancellationError()
+    }
+
+    private func replacePool(of client: PostgresClient) {
+        pool.withLock {
+            guard $0.client === client else { return }
+            $0.runner.cancel()
+            $0 = Pool(configuration, logger)
+        }
+    }
+}

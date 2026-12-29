@@ -1,0 +1,196 @@
+import SwiftUI
+import TodoCore
+
+struct PanelView: View {
+    static let size = CGSize(width: 410, height: 620)
+    @Bindable var model: AppModel
+    @FocusState private var field: Field?
+
+    enum Field { case add, search }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            if model.screen == .today { entry }
+            if case .unavailable(let reason) = model.connection {
+                warning(reason)
+            } else if let problem = model.actionError {
+                warning(problem)
+            }
+            ScrollView {
+                Group {
+                    switch model.screen {
+                    case .today: TodayView(model: model)
+                    case .removed: RemovedView(model: model)
+                    case .settings: SettingsView(model: model)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 70)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            footer
+        }
+        .overlay(alignment: .bottom) { toast }
+        .font(.system(size: 14))
+        .foregroundStyle(Theme.ink)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background(Theme.panel, in: .rect(cornerRadius: 14))
+        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.line) }
+        .clipShape(.rect(cornerRadius: 14))
+        .onChange(of: model.focusRequest, initial: true) {
+            field = model.search == nil ? .add : .search
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            if model.screen != .today {
+                IconButton(symbol: "chevron.left", label: "Back") { model.goBack() }
+            }
+            Text(title).font(.system(size: 19, weight: .semibold))
+            if model.screen == .today {
+                Text(model.now, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated))
+                    .font(.system(size: 13)).foregroundStyle(Theme.soft)
+            }
+            Spacer()
+            if model.screen == .today {
+                IconButton(symbol: "magnifyingglass", label: "Search") { model.toggleSearch() }
+                IconButton(symbol: "slider.horizontal.3", label: "Settings") { model.screen = .settings }
+            }
+        }
+        .padding(EdgeInsets(top: 12, leading: 16, bottom: 8, trailing: 12))
+    }
+
+    private var title: String {
+        switch model.screen {
+        case .today: "Today"
+        case .removed: "Removed"
+        case .settings: "Settings"
+        }
+    }
+
+    private var entry: some View {
+        VStack(spacing: 6) {
+            if model.search != nil {
+                input("Search todos", text: Binding(
+                    get: { model.search ?? "" }, set: { if model.search != nil { model.search = $0 } }))
+                    .focused($field, equals: .search)
+            }
+            input("Add a todo, then press Return", text: $model.draft)
+                .focused($field, equals: .add)
+                .onSubmit {
+                    model.add()
+                    field = .add
+                }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func input(_ prompt: String, text: Binding<String>) -> some View {
+        TextField(prompt, text: text, prompt: Text(prompt).foregroundStyle(Theme.soft))
+            .textFieldStyle(.plain)
+            .font(.system(size: 15))
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(Theme.field, in: .rect(cornerRadius: 9))
+    }
+
+    private func warning(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Theme.warnInk)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Theme.warnBack, in: .rect(cornerRadius: 10))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            Button("Removed (\(model.removed.count))") { model.screen = .removed }
+                .buttonStyle(.plain)
+            Spacer()
+            Circle().fill(model.connection == .ready ? Theme.good : Theme.accent).frame(width: 8, height: 8)
+            switch model.connection {
+            case .starting: Text("Starting")
+            case .ready: Text("Saved on this Mac")
+            case .unavailable: Text("Database unavailable")
+            }
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(Theme.soft)
+        .padding(.horizontal, 14)
+        .frame(height: 44)
+        .background(Theme.panel)
+        .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+    }
+
+    @ViewBuilder private var toast: some View {
+        if let pending = model.snapshot.pending, model.undoSeconds > 0 {
+            HStack {
+                Text(message(pending.status))
+                Spacer()
+                Button("Undo \(model.undoSeconds)") { model.undo() }
+                    .buttonStyle(.plain)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Theme.toastAction)
+                    .monospacedDigit()
+            }
+            .foregroundStyle(Theme.toastInk)
+            .padding(.horizontal, 14)
+            .frame(height: 42)
+            .background(Theme.toastBack, in: .rect(cornerRadius: 11))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 54)
+        }
+    }
+
+    private func message(_ status: Status) -> String {
+        switch status {
+        case .done: "Done"
+        case .removed: "Deleted"
+        case .snoozed: "Snoozed"
+        case .open: "Reopened"
+        }
+    }
+}
+
+struct IconButton: View {
+    let symbol: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Theme.soft)
+                .frame(width: 34, height: 34)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+struct ChipButton: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(Theme.field, in: .rect(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line) }
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
+}

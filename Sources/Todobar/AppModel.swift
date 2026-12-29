@@ -1,0 +1,220 @@
+import AppKit
+import Foundation
+import Observation
+import TodoCore
+
+@Observable
+final class AppModel {
+    enum Screen { case today, removed, settings }
+    enum Connection: Equatable {
+        case starting, ready
+        case unavailable(String)
+    }
+
+    private(set) var snapshot = Snapshot()
+    private(set) var connection = Connection.starting
+    private(set) var now = Date.now
+    private(set) var actionError: String?
+    var screen = Screen.today
+    var draft = ""
+    var search: String?
+    var selected: UUID?
+    var snoozing: UUID?
+    var hovered: UUID?
+    var showDone = false
+    var showSnoozed = false
+    var hotKeyWorks = true
+    var shortcut = Shortcut.saved {
+        didSet {
+            guard shortcut != oldValue else { return }
+            shortcut.save()
+            onShortcutChange?()
+        }
+    }
+    var focusRequest = 0
+
+    @ObservationIgnored var onShortcutChange: (() -> Void)?
+    @ObservationIgnored private let store: TodoStore
+    @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var migrated = false
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var last: Task<Void, Never>?
+    @ObservationIgnored private var adding: (title: String, id: UUID)?
+
+    init(store: TodoStore) {
+        self.store = store
+    }
+
+    var open: [Todo] { filtered(.open) }
+    var snoozed: [Todo] { filtered(.snoozed) }
+    var done: [Todo] { filtered(.done) }
+    var removed: [Todo] {
+        snapshot.todos.filter { $0.status == .removed }
+            .sorted { ($0.closedAt ?? .distantPast) > ($1.closedAt ?? .distantPast) }
+    }
+    var badge: Int { snapshot.todos.count { $0.status == .open } }
+    var isUnavailable: Bool {
+        if case .unavailable = connection { return true }
+        return false
+    }
+
+    var undoSeconds: Int {
+        guard let pending = snapshot.pending else { return 0 }
+        return max(0, Int(pending.expiresAt.timeIntervalSince(now).rounded(.up)))
+    }
+
+    private func filtered(_ status: Status) -> [Todo] {
+        let text = search?.trimmingCharacters(in: .whitespaces) ?? ""
+        return snapshot.todos.filter {
+            $0.status == status && (text.isEmpty || $0.title.localizedStandardContains(text))
+        }
+    }
+
+    func start() {
+        loop?.cancel()
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refresh()
+                let quick = self.snapshot.pending != nil
+                try? await Task.sleep(
+                    for: quick ? .seconds(1) : self.isUnavailable ? .seconds(3) : .seconds(30),
+                    tolerance: quick ? .milliseconds(100) : .seconds(1))
+            }
+        }
+    }
+
+    func stop() {
+        loop?.cancel()
+    }
+
+    private func refresh() async {
+        let started = revision
+        do {
+            if !migrated {
+                try await store.migrate()
+                migrated = true
+            }
+            now = .now
+            if snapshot.pending == nil || undoSeconds == 0 { try await store.settle() }
+            let loaded = try await store.load()
+            guard started == revision else { return }
+            apply(loaded)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error)
+        }
+    }
+
+    private func apply(_ loaded: Snapshot) {
+        now = .now
+        if snapshot != loaded { snapshot = loaded }
+        if connection != .ready { connection = .ready }
+    }
+
+    private func fail(_ error: any Error) {
+        guard !Task.isCancelled else { return }
+        if case StoreError.newerDatabase = error {
+            connection = .unavailable("The database was made by a newer version of this app.")
+        } else {
+            connection = .unavailable("The database isn't answering. Nothing can be saved until it's back.")
+        }
+    }
+
+    private func perform(_ work: @escaping (TodoStore) async throws -> Void, then: (() -> Void)? = nil) {
+        revision += 1
+        let previous = last
+        last = Task {
+            await previous?.value
+            do {
+                try await work(store)
+                actionError = nil
+                then?()
+            } catch {
+                actionError = "That change wasn't saved. Try again."
+            }
+            revision += 1
+            start()
+        }
+    }
+
+    func add() {
+        let title = draft
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let id = adding.flatMap { $0.title == title ? $0.id : nil } ?? UUID()
+        adding = (title, id)
+        perform({ try await $0.add(title, id: id) }, then: { [self] in
+            guard adding?.id == id else { return }
+            adding = nil
+            if draft == title { draft = "" }
+        })
+    }
+
+    func toggle(_ todo: Todo) {
+        if todo.status == .done { return reopen(todo) }
+        close(todo)
+        perform { try await $0.complete(todo.id) }
+    }
+
+    func remove(_ todo: Todo) {
+        close(todo)
+        perform { try await $0.remove(todo.id) }
+    }
+
+    func snooze(_ todo: Todo, _ choice: Snooze) {
+        close(todo)
+        perform { try await $0.snooze(todo.id, until: choice.date(from: .now)) }
+    }
+
+    func reopen(_ todo: Todo) {
+        close(todo)
+        perform { try await $0.reopen(todo.id) }
+    }
+
+    func undo() {
+        guard let id = snapshot.pending?.todoID else { return }
+        perform { try await $0.undo(id) }
+    }
+
+    func select(_ todo: Todo) {
+        selected = selected == todo.id ? nil : todo.id
+        snoozing = nil
+    }
+
+    func toggleSearch() {
+        search = search == nil ? "" : nil
+        focusRequest += 1
+    }
+
+    func escape() -> Bool {
+        if search != nil { search = nil }
+        else if screen != .today { screen = .today }
+        else if selected != nil { selected = nil; snoozing = nil }
+        else { return false }
+        focusRequest += 1
+        return true
+    }
+
+    func goBack() {
+        screen = .today
+        focusRequest += 1
+    }
+
+    func panelClosed() {
+        screen = .today
+        search = nil
+        actionError = nil
+    }
+
+    func undoFromKeyboard() -> Bool {
+        guard draft.isEmpty, search == nil, undoSeconds > 0 else { return false }
+        undo()
+        return true
+    }
+
+    private func close(_ todo: Todo) {
+        if selected == todo.id { selected = nil }
+        snoozing = nil
+    }
+}

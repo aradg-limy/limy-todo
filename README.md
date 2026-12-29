@@ -2,7 +2,15 @@
 
 A personal todo app for the Mac menu bar. One list for Linear issues, Slack requests, meetings and your own todos.
 
-**Status:** design mockup only. There is no app yet.
+**Status:** early. The menu bar app stores your own todos. Slack, Linear and calendar are not connected yet.
+
+## App
+
+Needs macOS 26, the Swift Command Line Tools with the macOS 26.5 SDK, `brew install postgresql@18`, and a code signing certificate named "Limy Todo Local" in your login Keychain.
+
+- `scripts/test.sh` runs the tests against a throwaway Postgres.
+- `scripts/install.sh` builds the app, installs it in `~/Applications`, and starts it at login with its own private Postgres. That database has no network port.
+- `scripts/uninstall.sh` removes the app and keeps your todos.
 
 ## Mockup
 
