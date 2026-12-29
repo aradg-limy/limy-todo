@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Menu bar todo mockup</title>
+<meta name="claude:search" content="Clickable mockup of a personal todo app that lives in the Mac menu bar. One panel lists meetings, Slack requests, Linear issues and own todos, with Done, Not relevant, Snooze and Undo. A side window plays situations such as a new Slack request, a meeting reminder, waking from sleep, an empty day and a source that stopped syncing. Looks like a macOS desktop with a status bar panel. All data is made up.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{
+  color-scheme:light dark;
+  --ink:light-dark(#1b1f22,#f1f3f2);
+  --soft:light-dark(#566065,#a9b3b4);
+  --panel:light-dark(rgba(250,250,248,.96),rgba(33,38,40,.96));
+  --field:light-dark(#ecedea,#2f3638);
+  --hover:light-dark(#eeefec,#2b3133);
+  --line:light-dark(#dcdeda,#3c4446);
+  --accent:light-dark(#c2361f,#ff8a6f);
+  --onaccent:light-dark(#fff,#2a0d06);
+  --warnbg:light-dark(#fbe3b8,#4d3a12);
+  --warnink:light-dark(#4b3200,#ffe2a6);
+  --bar:light-dark(rgba(255,255,255,.72),rgba(14,20,24,.66));
+  --sky1:light-dark(#f7c9a6,#0f1d2b);
+  --sky2:light-dark(#fbe9d2,#2b4552);
+  --sun:light-dark(#fff6e2,#e9eef0);
+  --h1:light-dark(#e3a98d,#24404b);
+  --h2:light-dark(#b97a6c,#1b323c);
+  --h3:light-dark(#5f6f73,#13262e);
+  --h4:light-dark(#2d4a50,#0b181e);
+}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+:root[data-look=light]{color-scheme:light}
+:root[data-look=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--sky2);color:var(--ink);font:15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,"Segoe UI",sans-serif;overflow-x:clip}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none;padding:0;text-align:start}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[hidden]{display:none!important}
+h1,h2,h3,p{margin:0}
+.paper{position:fixed;inset:0;width:100%;height:100%;z-index:-1}
+.bar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:16px;height:32px;padding:0 14px;background:var(--bar);backdrop-filter:blur(18px);font-size:13px;white-space:nowrap}
+.bar b{font-weight:650}
+.bar .gap{flex:1}
+.bar svg{display:block}
+#tray{display:flex;align-items:center;gap:5px;height:24px;padding:0 8px;border-radius:6px;font-weight:600;font-variant-numeric:tabular-nums}
+#tray[aria-expanded=true]{background:light-dark(rgba(0,0,0,.13),rgba(255,255,255,.2))}
+#tray .alert{width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.desk{display:grid;grid-template-columns:minmax(0,1fr) 410px;gap:16px;align-items:start;padding:10px 14px 18px;min-height:calc(100% - 32px)}
+.win{background:var(--panel);border:1px solid light-dark(rgba(0,0,0,.14),rgba(255,255,255,.14));border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.28)}
+.try{max-width:300px;padding:16px;margin-top:20px}
+.try h1{font-size:19px;line-height:1.2;font-weight:680}
+.try p{color:var(--soft);font-size:13px;margin:6px 0 12px}
+.try h2{font-size:13px;font-weight:600;color:var(--soft);margin:14px 0 6px}
+.try .acts{display:grid;gap:6px}
+.try .acts button{min-height:36px;padding:7px 11px;border-radius:8px;background:var(--field)}
+.try .acts button:hover{background:var(--line)}
+.seg{display:flex;background:var(--field);border-radius:8px;padding:2px}
+.seg button{flex:1;min-height:32px;padding:4px 8px;border-radius:6px;text-align:center;font-size:13px}
+.seg button[aria-pressed=true]{background:var(--panel);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+.side{position:relative;grid-column:2;grid-row:1}
+#panel{display:flex;flex-direction:column;height:calc(100dvh - 60px);max-height:780px;min-height:440px;overflow:hidden;position:relative}
+.head{display:flex;align-items:center;gap:6px;padding:12px 12px 8px 16px}
+.head h2{flex:1;font-size:19px;font-weight:680;line-height:1.2}
+.head h2 small{font-size:13px;font-weight:400;color:var(--soft);margin-inline-start:6px}
+.icon{display:grid;place-items:center;width:34px;height:34px;border-radius:8px;color:var(--soft);flex:none}
+.icon:hover{background:var(--hover);color:var(--ink)}
+.entry{padding:0 12px 8px;display:grid;gap:6px}
+.entry input{width:100%;height:38px;border:1px solid transparent;border-radius:9px;background:var(--field);padding:0 12px;font-size:15px}
+.entry input::placeholder{color:var(--soft);opacity:1}
+.list{flex:1;overflow-y:auto;padding:0 8px 76px;scrollbar-width:thin}
+.sec{display:flex;justify-content:space-between;align-items:baseline;width:100%;padding:14px 8px 4px;font-size:13px;font-weight:650;color:var(--soft)}
+button.sec{border-radius:6px}
+button.sec:hover{color:var(--ink)}
+.row{display:grid;grid-template-columns:30px minmax(0,1fr) auto;border-radius:10px;padding:2px 6px 2px 2px}
+.row:hover,.row.open{background:var(--hover)}
+.row.new{background:light-dark(#fde4db,#4a2a22)}
+.tick{display:grid;place-items:center;width:30px;height:36px}
+.tick i{width:18px;height:18px;border-radius:50%;border:1.7px solid var(--soft);display:grid;place-items:center}
+.tick:hover i{border-color:var(--accent)}
+.tick i svg{opacity:0}
+.tick:hover i svg{opacity:.55}
+.tick[aria-checked=true] i{background:var(--soft);border-color:var(--soft);color:var(--panel)}
+.tick[aria-checked=true] i svg{opacity:1}
+.main{padding:7px 4px;display:block;width:100%;border-radius:6px}
+.main strong{display:block;font-weight:500;overflow-wrap:anywhere}
+.main span{display:block;font-size:13px;color:var(--soft)}
+.past .main strong{color:var(--soft);font-weight:400}
+.gone .main strong{text-decoration:line-through;color:var(--soft)}
+.end{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--soft);padding-top:5px;align-self:start;min-height:34px;white-space:nowrap}
+.end .due{color:var(--accent);font-weight:600}
+.quick{display:none;min-height:28px;padding:3px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line);color:var(--ink);font-weight:550}
+@media(hover:hover){.row:not(.open):hover .quick,.row:not(.open):focus-within .quick{display:block}.row:not(.open):hover .due,.row:not(.open):focus-within .due{display:none}}
+.pill{min-height:28px;padding:3px 11px;border-radius:14px;background:var(--accent);color:var(--onaccent);font-weight:600;font-size:13px}
+.more{grid-column:2/4;padding:0 4px 9px}
+.quote{background:var(--field);border-radius:9px;padding:9px 11px;font-size:14px;margin-bottom:8px;overflow-wrap:anywhere}
+.quote small{display:block;font-size:13px;color:var(--soft);margin-top:4px}
+.do{display:flex;flex-wrap:wrap;gap:6px}
+.do button,.do a{min-height:32px;padding:5px 11px;border-radius:8px;background:var(--field);font-size:13px;font-weight:550;border:1px solid var(--line)}
+.do button:hover{border-color:var(--soft)}
+.none{padding:4px 10px 6px;color:var(--soft);font-size:14px}
+.warn{margin:0 12px 6px;padding:10px 12px;border-radius:10px;background:var(--warnbg);color:var(--warnink);font-size:14px;display:flex;gap:10px;align-items:center}
+.warn p{flex:1}
+.warn button{font-weight:650;text-decoration:underline;text-underline-offset:3px;min-height:32px}
+.foot{display:flex;align-items:center;gap:12px;border-top:1px solid var(--line);padding:6px 14px;font-size:13px;color:var(--soft);min-height:44px}
+.foot button{min-height:32px;font-weight:550}
+.foot button:hover{color:var(--ink)}
+.foot .sync{margin-inline-start:auto;display:flex;align-items:center;gap:6px}
+.dot{width:8px;height:8px;border-radius:50%;background:#2f9e5b;flex:none}
+.dot.bad{background:var(--accent)}
+.toast{position:absolute;left:12px;right:12px;bottom:54px;display:flex;align-items:center;gap:12px;padding:9px 14px;border-radius:11px;background:light-dark(#23292c,#eef0ee);color:light-dark(#fff,#1b1f22);font-size:14px;box-shadow:0 8px 24px rgba(0,0,0,.3)}
+.toast p{flex:1}
+.toast button{font-weight:650;min-height:32px;white-space:nowrap;color:light-dark(#ffb09c,#a92b16)}
+.clear{text-align:center;padding:56px 28px 30px}
+.clear svg{display:block;margin:0 auto 16px}
+.clear h3{font-size:19px}
+.clear p{color:var(--soft);margin-top:6px}
+.card{padding:11px 8px;border-bottom:1px solid var(--line)}
+.card p{overflow-wrap:anywhere}
+.card small{display:block;font-size:13px;color:var(--soft);margin:3px 0 8px}
+.set{padding:4px 8px}
+.set h3{font-size:13px;color:var(--soft);font-weight:650;margin:16px 0 4px}
+.set label,.set .ln{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;border-bottom:1px solid var(--line);font-size:14px}
+.set small{display:block;color:var(--soft);font-size:13px}
+.set select{height:32px;border-radius:8px;border:1px solid var(--line);background:var(--field);padding:0 8px;font-size:14px;max-width:170px}
+.set input[type=checkbox]{appearance:none;width:38px;height:23px;border-radius:12px;background:var(--line);position:relative;flex:none;margin:0;cursor:pointer}
+.set input[type=checkbox]::after{content:"";position:absolute;width:19px;height:19px;border-radius:50%;background:#fff;top:2px;left:2px;transition:left .15s}
+.set input[type=checkbox]:checked{background:var(--accent)}
+.set input[type=checkbox]:checked::after{left:17px}
+#note{position:absolute;top:0;right:0;width:100%;max-width:370px;z-index:4;padding:12px 14px;animation:slide .3s ease-out}
+#note .top{display:flex;gap:11px;width:100%}
+#note .badge{width:38px;height:38px;border-radius:10px;background:var(--accent);color:var(--onaccent);display:grid;place-items:center;flex:none}
+#note strong{display:block}
+#note .top span span{display:block;font-size:14px;overflow-wrap:anywhere}
+#note .do{margin-top:10px;padding-inline-start:49px}
+#closed{text-align:end;padding:14px 4px;font-weight:600;color:light-dark(#3a2a22,#eef2f1)}
+@keyframes slide{from{transform:translateX(40px);opacity:0}}
+@media(max-width:679px){
+  .desk{grid-template-columns:minmax(0,1fr);padding:10px 16px 24px}
+  .side{grid-column:1}
+  .try{grid-row:2;max-width:none;margin-top:4px}
+  .bar .menu{display:none}
+  #panel{height:auto;max-height:none}
+  .list{overflow:visible;padding-bottom:70px}
+  #note{max-width:none}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<svg class="paper" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+  <defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--sky1)"/><stop offset=".75" style="stop-color:var(--sky2)"/></linearGradient></defs>
+  <rect width="1200" height="800" fill="url(#sky)"/>
+  <circle cx="430" cy="330" r="62" style="fill:var(--sun)"/>
+  <path style="fill:var(--h1)" d="M0 470C120 400 210 380 320 430S520 520 640 440 850 330 980 400 1120 460 1200 420V800H0Z"/>
+  <path style="fill:var(--h2)" d="M0 560C140 500 240 500 380 550S620 600 760 530 1010 470 1200 550V800H0Z"/>
+  <path style="fill:var(--h3)" d="M0 640C170 590 330 620 470 650S760 690 900 630 1100 600 1200 640V800H0Z"/>
+  <path style="fill:var(--h4)" d="M0 730C220 680 380 720 560 735S900 740 1200 700V800H0Z"/>
+</svg>
+
+<div class="bar">
+  <b class="menu">Finder</b><span class="menu">File</span><span class="menu">Edit</span><span class="menu">View</span>
+  <span class="gap"></span>
+  <button id="tray" aria-expanded="true" aria-controls="panel"></button>
+  <span id="clock"></span>
+</div>
+
+<main class="desk">
+  <div class="side">
+    <div id="note" class="win" role="status" hidden></div>
+    <section id="panel" class="win" aria-label="Todo panel"></section>
+    <p id="closed" hidden>Click the tick icon in the menu bar to open the list.</p>
+  </div>
+  <aside class="win try">
+    <h1>Menu bar todo mockup</h1>
+    <p>Everything here is sample data. Nothing is connected. Click a row for its actions, or play a situation.</p>
+    <div class="acts" id="acts"></div>
+    <h2>Appearance</h2>
+    <div class="seg" id="looks"></div>
+  </aside>
+</main>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const svg=(d,n=16)=>`<svg width="${n}" height="${n}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const I={
+  tick:n=>svg('<path d="M3.5 8.5l3 3 6-7"/>',n),
+  tray:svg('<rect x="1.8" y="1.8" width="12.4" height="12.4" rx="3.6"/><path d="M5 8.3l2.2 2.2L11.2 6"/>',17),
+  search:svg('<circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4L14 14"/>'),
+  gear:svg('<path d="M2 4.5h6M12 4.5h2M2 11.5h2M8 11.5h6"/><circle cx="10" cy="4.5" r="1.9"/><circle cx="6" cy="11.5" r="1.9"/>'),
+  back:svg('<path d="M10 3L5 8l5 5"/>')
+};
+
+const seed=()=>({
+  view:'today',open:true,tab:'skipped',look:'auto',now:815,sel:null,snz:null,find:null,show:{backlog:false,done:false,snoozed:false},
+  bad:false,undo:null,note:null,fresh:null,n:1,draft:'',mute:['#random'],
+  set:{emoji:'pushpin',before:'5',asks:true,meets:true,login:true},
+  items:[
+    {id:'m1',src:'meet',title:'Team standup',from:600,to:615},
+    {id:'m2',src:'meet',title:'1:1 with Maya',from:690,to:720},
+    {id:'m3',src:'meet',title:'Design review',from:840,to:870,join:true,info:'Google Meet, 5 people'},
+    {id:'m4',src:'meet',title:'Customer call: Northwind',from:960,to:990,join:true,info:'Zoom, 3 people'},
+    {id:'s1',src:'slack',title:'Send Dana the Q4 numbers',who:'Dana',where:'direct message',at:'12:48',due:'Thu',msg:'hey, can you send me the Q4 numbers by Thursday? need them for the board deck',why:'Direct request with a deadline'},
+    {id:'s2',src:'slack',title:'לעבור על המצגת לפני הפגישה מחר',who:'Noa',where:'direct message',at:'11:20',due:'Tomorrow',msg:'היי, אפשר שתעבור על המצגת לפני הפגישה מחר?',why:'Direct request with a deadline'},
+    {id:'s3',src:'slack',title:'Review the pricing doc',who:'Tom',where:'thread in #product',at:'10:32',replied:true,msg:'@you could you take a look at the pricing doc when you get a sec?',why:'You were mentioned with a request'},
+    {id:'s4',src:'slack',title:'Check the export limits for Northwind',who:'Priya (external)',where:'#northwind-shared',at:'Yesterday',msg:'Our exports stop at 10k rows, is that expected?',why:'You marked this message with your emoji'},
+    {id:'l1',src:'linear',key:'ABC-123',title:'Fix login redirect loop',state:'In progress',plan:true},
+    {id:'l2',src:'linear',key:'ABC-130',title:'Update onboarding copy',state:'Todo'},
+    {id:'l3',src:'linear',key:'ABC-098',title:'Add retry to the import job',state:'Backlog',back:true},
+    {id:'l4',src:'linear',key:'ABC-101',title:'Clean up unused feature flags',state:'Backlog',back:true},
+    {id:'l5',src:'linear',key:'ABC-117',title:'Document the staging setup',state:'Triage',back:true},
+    {id:'n1',src:'mine',title:'Book flights for February'}
+  ].map(i=>({status:'open',...i})),
+  skipped:[
+    {id:'k1',msg:'fyi the deploy is done, all green',who:'Tom, direct message, 12:10',why:'Looks like an update, not a request'},
+    {id:'k2',msg:'we should probably look at the dashboards at some point',who:'Maya, thread in #product, 11:02',why:'No clear request to you'},
+    {id:'k3',msg:'Can you check the attached file?',who:'Omer, direct message, 09:40',why:"Couldn't check: Claude gave no valid answer twice",fail:true}
+  ]
+});
+
+let S=seed();
+let timer=null;
+
+const hm=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
+const get=id=>S.items.find(i=>i.id===id);
+const live=src=>S.items.filter(i=>i.src===src&&i.status==='open');
+const ended=i=>i.src==='meet'&&(i.to<=S.now||i.status==='done');
+const count=()=>live('slack').length+live('mine').length+live('linear').filter(i=>i.plan).length;
+const hit=i=>!S.find||(i.title+' '+(i.who||'')+' '+(i.msg||'')+' '+(i.key||'')).toLowerCase().includes(S.find.toLowerCase());
+
+const when=i=>{
+  if(ended(i))return 'Ended';
+  if(i.from<=S.now)return 'Now, until '+hm(i.to);
+  const d=i.from-S.now;
+  return d<60?`in ${d} min`:hm(i.from);
+};
+
+const sub=i=>({
+  meet:()=>`${hm(i.from)} to ${hm(i.to)}`,
+  slack:()=>`${esc(i.who)}, ${esc(i.where)}${i.replied?', you replied':''}`,
+  linear:()=>`${esc(i.key)}, ${esc(i.state)}${i.plan?', planned for today':''}`,
+  mine:()=>i.when?esc(i.when):'Added by you'
+}[i.src]());
+
+const detail=i=>{
+  const b=(a,t)=>`<button data-a="${a}" data-id="${i.id}">${t}</button>`;
+  const q=i.src==='slack'?`<div class="quote" dir="auto">${esc(i.msg)}<small dir="ltr">${esc(i.who)} at ${esc(i.at)}. ${esc(i.why)}.</small></div>`
+    :i.src==='meet'&&i.info?`<div class="quote">${esc(i.info)}</div>`:'';
+  const s=S.snz===i.id?`<div class="do" style="margin-top:6px">${['In 1 hour','Tomorrow morning','Monday morning'].map(t=>`<button data-a="snoozeto" data-id="${i.id}" data-v="${t}">${t}</button>`).join('')}</div>`:'';
+  const acts=i.src==='meet'
+    ?(ended(i)?'':b('drop','Not relevant'))+b('source','Open in Calendar')
+    :b('drop',i.src==='mine'?'Delete':'Not relevant')+b('snooze','Snooze')
+      +(i.src==='linear'?b('plan',i.plan?'Remove from today':'Plan for today')+b('source','Open in Linear'):'')
+      +(i.src==='slack'?b('source','Open in Slack'):'');
+  return `<div class="more">${q}<div class="do">${acts}</div>${s}</div>`;
+};
+
+const row=i=>{
+  const o=S.sel===i.id,d=ended(i)||i.status==='done';
+  const auto=i.src==='meet'&&i.to<=S.now;
+  return `<div class="row${o?' open':''}${auto?' past':''}${i.status==='done'?' gone':''}${S.fresh===i.id?' new':''}">
+    <button class="tick" role="checkbox" aria-checked="${d}" data-a="done" data-id="${i.id}" ${auto?'disabled':''} aria-label="Done: ${esc(i.title)}"><i>${I.tick(12)}</i></button>
+    <button class="main" data-a="open" data-id="${i.id}" aria-expanded="${o}"><strong dir="auto">${esc(i.title)}</strong><span>${sub(i)}</span></button>
+    <div class="end">${i.src==='meet'?when(i):''}${i.due&&i.status==='open'?`<span class="due">${esc(i.due)}</span>`:''}${i.join&&!ended(i)&&i.from-S.now<=30?`<button class="pill" data-a="join" data-id="${i.id}">Join</button>`:''}${i.src==='slack'&&i.status==='open'&&!o?`<button class="quick" data-a="drop" data-id="${i.id}" aria-label="Not relevant: ${esc(i.title)}">Not relevant</button>`:''}</div>
+    ${o?detail(i):''}
+  </div>`;
+};
+
+const sec=(t,rows,none)=>rows.length||!S.find?`<h3 class="sec"><span>${t}</span><span>${rows.length||''}</span></h3>${rows.map(row).join('')||`<p class="none">${none}</p>`}`:'';
+const fold=(k,t,rows)=>rows.length?`<button class="sec" data-a="fold" data-v="${k}" aria-expanded="${S.show[k]}"><span>${t} (${rows.length})</span><span>${S.show[k]?'Hide':'Show'}</span></button>${S.show[k]?rows.map(row).join(''):''}`:'';
+
+const today=()=>{
+  const open=S.items.filter(i=>i.status==='open'&&!ended(i));
+  const f=a=>a.filter(hit);
+  const done=f(S.items.filter(i=>i.status==='done'&&i.src!=='meet'));
+  const snoozed=f(S.items.filter(i=>i.status==='snoozed'));
+  if(!open.length&&!S.find)return `<div class="clear"><svg width="120" height="72" viewBox="0 0 120 72" aria-hidden="true"><circle cx="60" cy="44" r="20" style="fill:var(--accent)"/><path style="fill:var(--h1)" d="M0 60C20 42 36 44 54 54S92 64 120 46V72H0Z"/><path style="fill:var(--h3)" d="M0 68C28 56 52 62 72 66S106 68 120 60V72H0Z"/></svg><h3>Nothing left today</h3><p>New requests and meetings will show up here by themselves.</p></div>${fold('done','Done today',done)}${fold('snoozed','Snoozed',snoozed)}`;
+  const lin=f(live('linear'));
+  const out=sec('Meetings',f(S.items.filter(i=>i.src==='meet'&&(i.status==='open'||i.status==='done'))),'No meetings today.')
+    +sec('Slack',f(live('slack')),'No open requests.')
+    +sec('Linear',lin.filter(i=>!i.back),'No active issues.')
+    +fold('backlog','Backlog and triage',lin.filter(i=>i.back))
+    +sec('Mine',f(live('mine')),'Add your own todos above.')
+    +fold('snoozed','Snoozed',snoozed)+fold('done','Done today',done);
+  return out||'<p class="none" style="padding-top:24px">Nothing matches your search.</p>';
+};
+
+const review=()=>{
+  const gone=S.items.filter(i=>i.status==='removed');
+  const card=(m,s,a,id,t)=>`<div class="card"><p dir="auto">${esc(m)}</p><small>${esc(s)}</small><div class="do"><button data-a="${a}" data-id="${id}">${t}</button></div></div>`;
+  return `<div class="seg" style="margin:2px 6px 8px"><button data-a="tab" data-v="skipped" aria-pressed="${S.tab==='skipped'}">Skipped (${S.skipped.length})</button><button data-a="tab" data-v="removed" aria-pressed="${S.tab==='removed'}">Removed (${gone.length})</button></div>`
+  +(S.tab==='skipped'
+    ?`<p class="none">Messages that were checked but not added. Adding one teaches the app what it missed.</p>`+(S.skipped.map(k=>card(k.msg,`${k.who}. ${k.why}.`,'rescue',k.id,'Add to my list')).join('')||'<p class="none">Nothing skipped.</p>')
+    :`<p class="none">Kept for 30 days.</p>`+(gone.map(i=>card(i.title,i.src==='slack'?`${i.who}, ${i.where}`:{linear:'Linear issue, unchanged in Linear',meet:'Meeting',mine:'Your todo'}[i.src],'restore',i.id,'Put back')).join('')||'<p class="none">Nothing removed yet.</p>'));
+};
+
+const settings=()=>{
+  const c=(k,t,s)=>`<label for="set-${k}"><span>${t}${s?`<small>${s}</small>`:''}</span><input type="checkbox" id="set-${k}" data-set="${k}" ${S.set[k]?'checked':''}></label>`;
+  const sel=(k,t,o)=>`<label for="set-${k}"><span>${t}</span><select id="set-${k}" data-set="${k}">${o.map(([v,n])=>`<option value="${v}" ${S.set[k]===v?'selected':''}>${n}</option>`).join('')}</select></label>`;
+  const src=(n,t,bad)=>`<div class="ln"><span>${n}<small>${t}</small></span><i class="dot${bad?' bad':''}"></i></div>`;
+  return `<div class="set"><h3>Sources</h3>
+  ${src('Slack',S.bad?'Stopped syncing at 12:50':'DMs, mentions and your threads',S.bad)}${src('Linear','Issues assigned to you')}${src('Google Calendar','Read through macOS')}
+  <h3>Slack</h3>
+  ${sel('emoji','Emoji that adds a message',[['pushpin','Pushpin'],['eyes','Eyes'],['memo','Memo'],['inbox','Inbox tray']])}
+  <div class="ln"><span>Never checked<small>${S.mute.length?S.mute.map(esc).join(', '):'No conversations'}</small></span>${S.mute.length?'<span class="do"><button data-a="unmute">Clear</button></span>':''}</div>
+  <div class="ln"><span>Stored Slack text<small>Closed todos are cleared after 30 days</small></span><span class="do"><button data-a="wipe">Delete all</button></span></div>
+  <h3>Notifications</h3>
+  ${c('asks','New Slack requests','Only clear ones you have not answered')}${c('meets','Meeting reminders')}
+  ${sel('before','Remind me before a meeting',[['2','2 minutes'],['5','5 minutes'],['10','10 minutes']])}
+  <h3>General</h3>${c('login','Open at login')}
+  <div class="ln"><span>Open from anywhere</span><span>Option + Space</span></div></div>`;
+};
+
+const drawPanel=()=>{
+  const p=$('#panel'),l=p.querySelector('.list'),y=l&&l.dataset.v===S.view?l.scrollTop:0;
+  const act=document.activeElement,key=act&&p.contains(act)?[act.id,act.dataset.a,act.dataset.id,act.dataset.v,act.selectionStart]:null;
+  const main=S.view==='today';
+  const icon=(a,t,i)=>`<button class="icon" data-a="${a}" aria-label="${t}" title="${t}">${i}</button>`;
+  p.innerHTML=`<header class="head">${main?`<h2>Today<small>Tue 29 Dec</small></h2>${icon('find','Search',I.search)}${icon('settings','Settings',I.gear)}`:`${icon('home','Back',I.back)}<h2>${S.view==='review'?'Skipped and removed':'Settings'}</h2>`}</header>
+  ${main?`<div class="entry">${S.find!==null?`<input id="find" type="search" placeholder="Search todos" aria-label="Search todos" value="${esc(S.find)}">`:''}<input id="add" placeholder="Add a todo, then press Return" aria-label="Add a todo" autocomplete="off" value="${esc(S.draft)}"></div>`:''}
+  ${S.bad&&main?`<div class="warn"><p><b>Slack stopped syncing at 12:50.</b> New requests may be missing.</p><button data-a="fix">Reconnect</button></div>`:''}
+  <div class="list" data-v="${S.view}">${main?today():S.view==='review'?review():settings()}</div>
+  ${S.undo?`<div class="toast" role="status"><p>${esc(S.undo.text)}</p>${S.undo.mute?`<button data-a="mute">Mute ${esc(S.undo.mute)}</button>`:''}${S.undo.id?`<button data-a="undo">Undo <span id="left">${S.undo.left}</span></button>`:''}</div>`:''}
+  <footer class="foot"><button data-a="review">Skipped (${S.skipped.length})</button><span class="sync"><i class="dot${S.bad?' bad':''}"></i>${S.bad?'Slack needs attention':'All synced '+hm(S.now)}</span></footer>`;
+  p.querySelector('.list').scrollTop=y;
+  if(key){
+    const n=key[0]?document.getElementById(key[0]):[...p.querySelectorAll('[data-a]')].find(e=>e.dataset.a===key[1]&&e.dataset.id===key[2]&&e.dataset.v===key[3]);
+    if(n){n.focus({preventScroll:true});if(key[4]!=null&&n.setSelectionRange)n.setSelectionRange(key[4],key[4]);}
+  }
+};
+
+const draw=()=>{
+  drawPanel();
+  $('#panel').hidden=!S.open;
+  $('#closed').hidden=S.open||!!S.note;
+  const n=count();
+  $('#tray').innerHTML=I.tray+(n?`<span>${n}</span>`:'')+(S.bad?'<span class="alert"></span>':'');
+  $('#tray').setAttribute('aria-expanded',S.open);
+  $('#tray').setAttribute('aria-label',`Todos, ${n} open${S.bad?', Slack needs attention':''}`);
+  $('#clock').textContent='Tue 29 Dec '+hm(S.now);
+  const N=S.note,x=$('#note');
+  x.hidden=!N;
+  x.innerHTML=N?`<button class="top" data-a="noteopen"><span class="badge">${I.tick(22)}</span><span><strong>${esc(N.title)}</strong><span dir="auto">${esc(N.text)}</span></span></button><div class="do">${N.acts.map(([a,t])=>`<button data-a="${a}" data-id="${N.id||''}">${t}</button>`).join('')}</div>`:'';
+  if(S.look==='auto')delete document.documentElement.dataset.look;else document.documentElement.dataset.look=S.look;
+  $('#looks').innerHTML=[['auto','Auto'],['light','Light'],['dark','Dark']].map(([v,t])=>`<button data-look="${v}" aria-pressed="${S.look===v}">${t}</button>`).join('');
+};
+
+const settle=()=>{
+  clearInterval(timer);
+  const u=S.undo;
+  S.undo=null;
+  if(u&&u.after)say(u.after);
+};
+const run=()=>{
+  clearInterval(timer);
+  timer=setInterval(()=>{
+    if(!S.undo)return clearInterval(timer);
+    S.undo.left--;
+    if(S.undo.left<=0){settle();draw();}
+    else{const e=$('#left');if(e)e.textContent=S.undo.left;}
+  },1000);
+};
+const say=text=>{S.undo={text,left:4};run();};
+const hold=(i,status,text,more)=>{
+  const prev=i.status;
+  S.undo={id:i.id,prev,text,left:10,...more};
+  i.status=status;
+  if(S.sel===i.id)S.sel=null;
+  run();
+};
+const notify=n=>{S.note=n;S.open=false;};
+
+const A={
+  open:i=>{S.sel=S.sel===i.id?null:i.id;S.snz=null;S.fresh=null;},
+  done:i=>{
+    if(i.status==='done'){i.status='open';S.undo=null;return;}
+    hold(i,'done',i.src==='linear'?`${i.key} done. Linear updates when this closes.`:'Done',i.src==='linear'?{after:`${i.key} is now Done in Linear`}:{});
+  },
+  drop:i=>hold(i,'removed',{slack:'Removed. The app will learn from this.',linear:'Hidden here. Linear is unchanged.',meet:'Meeting hidden',mine:'Deleted'}[i.src],i.src==='slack'?{mute:i.who.split(' ')[0]}:{}),
+  snooze:i=>{S.snz=S.snz===i.id?null:i.id;},
+  snoozeto:(i,v)=>{S.snz=null;i.when=v;hold(i,'snoozed','Snoozed: '+v.toLowerCase());},
+  plan:i=>{i.plan=!i.plan;},
+  source:()=>say('In the real app, this opens the original.'),
+  join:()=>say('In the real app, this opens the call.'),
+  undo:()=>{const i=get(S.undo.id);if(i){i.status=S.undo.prev;if(S.undo.prev!=='snoozed'&&i.src!=='mine')delete i.when;}S.undo=null;},
+  mute:()=>{const m=S.undo.mute;if(!S.mute.includes(m))S.mute.push(m);say(`${m} muted. Change this in settings.`);},
+  unmute:()=>{S.mute=[];},
+  wipe:()=>say('In the real app, this asks you to confirm first.'),
+  fold:(i,v)=>{S.show[v]=!S.show[v];},
+  tab:(i,v)=>{S.tab=v;},
+  find:()=>{S.find=S.find===null?'':null;},
+  settings:()=>{S.view='settings';},
+  review:()=>{S.view='review';},
+  home:()=>{S.view='today';},
+  fix:()=>{S.bad=false;say('Slack reconnected. 0 requests were missed.');},
+  restore:i=>{i.status='open';say('Back on your list');},
+  rescue:(i,v,id)=>{
+    const k=S.skipped.find(s=>s.id===id);
+    S.skipped=S.skipped.filter(s=>s!==k);
+    const [who,where,at]=k.who.split(', ');
+    S.items.push({id:'r'+S.n++,src:'slack',status:'open',title:k.msg,who,where,at,msg:k.msg,why:'You added this from Skipped'});
+    say('Added to your list');
+  },
+  noteopen:()=>{const n=S.note;S.note=null;S.open=true;S.view='today';if(n.id){S.sel=n.id;S.fresh=n.id;}},
+  notedone:i=>{S.note=null;S.open=true;S.view='today';A.done(i);},
+  notedrop:i=>{S.note=null;S.open=true;S.view='today';A.drop(i);},
+  notejoin:()=>{S.note=null;S.open=true;A.join();},
+  noteclose:()=>{S.note=null;}
+};
+
+const play=[
+  ['Someone asks you something on Slack',()=>{
+    const id='q'+S.n++;
+    const at=S.items.findIndex(i=>i.src==='slack');
+    S.items.splice(at<0?S.items.length:at,0,{id,src:'slack',status:'open',title:'Approve the new landing page',who:'Maya',where:'direct message',at:hm(S.now),due:'Today',msg:'can you approve the new landing page today? we want it live before the weekend',why:'Direct request with a deadline'});
+    notify({id,title:'Maya asked you',text:'Approve the new landing page (today)',acts:[['notedrop','Not relevant'],['notedone','Done'],['noteclose','Close']]});
+  }],
+  ['A meeting is about to start',()=>{
+    const m=get('m3');m.status='open';S.now=m.from-Number(S.set.before);
+    notify({id:'m3',title:'14:00 Design review',text:'Google Meet, 5 people',acts:[['notejoin','Join'],['noteclose','Close']]});
+  }],
+  ['That meeting ends',()=>{S.now=871;S.note=null;S.open=true;S.view='today';S.fresh='m3';say('Design review ended and ticked itself off');}],
+  ['The Mac wakes from sleep',()=>{
+    const add=[['Share the interview notes','Omer','can you share your notes from the interview?'],['Confirm the offsite dates','Lena','which dates work for you for the offsite?']];
+    add.forEach(([title,who,msg])=>S.items.push({id:'w'+S.n++,src:'slack',status:'open',title,who,where:'direct message',at:hm(S.now),msg,why:'Direct request'}));
+    notify({title:'2 new requests while you were away',text:'From Omer and Lena',acts:[['noteopen','Show'],['noteclose','Close']]});
+  }],
+  ['Slack stops syncing',()=>{S.bad=true;S.open=true;S.view='today';S.note=null;}],
+  ['An empty day',()=>{S.items.forEach(i=>{if(i.src==='meet')i.status='removed';else if(i.status==='open')i.status='done';});S.undo=null;S.note=null;S.sel=null;S.open=true;S.view='today';S.find=null;}],
+  ['Start over',()=>{const l=S.look;S=seed();S.look=l;}]
+];
+$('#acts').innerHTML=play.map(([t],n)=>`<button data-play="${n}">${t}</button>`).join('');
+
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button');
+  if(!b)return;
+  if(b.dataset.play){play[b.dataset.play][1]();draw();return;}
+  if(b.dataset.look){S.look=b.dataset.look;draw();return;}
+  if(b.id==='tray'){S.open=!S.open;S.note=null;draw();return;}
+  const a=b.dataset.a;
+  if(!A[a])return;
+  A[a](get(b.dataset.id),b.dataset.v,b.dataset.id);
+  draw();
+  if(a==='find'&&S.find!==null)$('#find').focus();
+});
+document.addEventListener('input',e=>{
+  if(e.target.id==='add')S.draft=e.target.value;
+  if(e.target.id==='find'){S.find=e.target.value;draw();}
+});
+document.addEventListener('change',e=>{
+  const k=e.target.dataset.set;
+  if(k)S.set[k]=e.target.type==='checkbox'?e.target.checked:e.target.value;
+});
+document.addEventListener('keydown',e=>{
+  const t=e.target;
+  if(t.id==='add'&&e.key==='Enter'&&!e.isComposing&&t.value.trim()){
+    S.items.push({id:'u'+S.n++,src:'mine',status:'open',title:t.value.trim()});
+    S.draft='';t.value='';draw();return;
+  }
+  if(e.key==='Escape'){
+    if(S.find!==null)S.find=null;else if(S.view!=='today')S.view='today';else if(S.sel)S.sel=null;else S.open=false;
+    draw();return;
+  }
+  if(/^(ArrowDown|ArrowUp)$/.test(e.key)&&t.closest('#panel')&&t.tagName!=='SELECT'){
+    const all=[...document.querySelectorAll('#panel .main')],n=all.indexOf(t);
+    const to=all[n<0?0:n+(e.key==='ArrowDown'?1:-1)];
+    if(to){e.preventDefault();to.focus();}
+    return;
+  }
+  if(t.classList.contains('main')&&!e.metaKey&&!e.ctrlKey&&!e.altKey){
+    const i=get(t.dataset.id),k=e.key.toLowerCase();
+    if(i&&i.status==='open'&&!ended(i)&&(k==='d'||k==='n')){
+      const all=[...document.querySelectorAll('#panel .main')],n=all.indexOf(t);
+      A[k==='d'?'done':'drop'](i);draw();
+      const left=document.querySelectorAll('#panel .main');
+      if(left.length)left[Math.min(n,left.length-1)].focus();
+    }
+  }
+});
+
+const hot=self.claude?.hot;
+const start=d=>{if(d&&d.items)S=d;draw();if(S.undo)run();};
+hot?.snapshot?.(()=>S);
+if(hot?.ready)hot.ready(start);else start(hot?.data);
+}
+</script>
+</body>
+</html>
