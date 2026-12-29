@@ -22,6 +22,7 @@ final class AppModel {
     var snoozing: UUID?
     var hovered: UUID?
     var showDone = false
+    var showBacklog = false
     var showSnoozed = false
     var hotKeyWorks = true
     var shortcut = Shortcut.saved {
@@ -33,6 +34,7 @@ final class AppModel {
     }
     var focusRequest = 0
 
+    let linear: LinearConnector
     @ObservationIgnored var onShortcutChange: (() -> Void)?
     @ObservationIgnored private let store: TodoStore
     @ObservationIgnored private var loop: Task<Void, Never>?
@@ -43,6 +45,8 @@ final class AppModel {
 
     init(store: TodoStore) {
         self.store = store
+        self.linear = LinearConnector(store: store)
+        linear.onChange = { [weak self] in self?.start() }
     }
 
     var open: [Todo] { filtered(.open) }
@@ -52,7 +56,21 @@ final class AppModel {
         snapshot.todos.filter { $0.status == .removed }
             .sorted { ($0.closedAt ?? .distantPast) > ($1.closedAt ?? .distantPast) }
     }
-    var badge: Int { snapshot.todos.count { $0.status == .open } }
+    var mine: [Todo] { open.filter { $0.source == .mine } }
+    var activeIssues: [Todo] { issues.filter { $0.issue?.isActive == true } }
+    var backlogIssues: [Todo] { issues.filter { $0.issue?.isActive != true } }
+    var badge: Int {
+        snapshot.todos.count { $0.status == .open && ($0.source != .linear || $0.planned) }
+    }
+    private var issues: [Todo] {
+        open.filter { $0.source == .linear }.sorted { rank($0) < rank($1) }
+    }
+    private func rank(_ todo: Todo) -> (Int, Int, Int, Date) {
+        let priority = todo.issue?.priority ?? 0
+        return (
+            todo.planned ? 0 : 1, todo.issue?.stateType == "started" ? 0 : 1,
+            priority == 0 ? 5 : priority, todo.createdAt)
+    }
     var isUnavailable: Bool {
         if case .unavailable = connection { return true }
         return false
@@ -66,7 +84,8 @@ final class AppModel {
     private func filtered(_ status: Status) -> [Todo] {
         let text = search?.trimmingCharacters(in: .whitespaces) ?? ""
         return snapshot.todos.filter {
-            $0.status == status && (text.isEmpty || $0.title.localizedStandardContains(text))
+            $0.status == status && (text.isEmpty || $0.title.localizedStandardContains(text)
+                || $0.issue?.identifier.localizedStandardContains(text) == true)
         }
     }
 
@@ -105,6 +124,10 @@ final class AppModel {
         } catch {
             fail(error)
         }
+    }
+
+    func show(_ loaded: Snapshot) {
+        snapshot = loaded
     }
 
     private func apply(_ loaded: Snapshot) {
@@ -170,6 +193,10 @@ final class AppModel {
     func reopen(_ todo: Todo) {
         close(todo)
         perform { try await $0.reopen(todo.id) }
+    }
+
+    func plan(_ todo: Todo) {
+        perform { try await $0.setPlanned(todo.id, !todo.planned) }
     }
 
     func undo() {

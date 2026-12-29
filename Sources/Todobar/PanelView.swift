@@ -113,10 +113,10 @@ struct PanelView: View {
             Button("Removed (\(model.removed.count))") { model.screen = .removed }
                 .buttonStyle(.plain)
             Spacer()
-            Circle().fill(model.connection == .ready ? Theme.good : Theme.accent).frame(width: 8, height: 8)
+            Circle().fill(isHealthy ? Theme.good : Theme.accent).frame(width: 8, height: 8)
             switch model.connection {
             case .starting: Text("Starting")
-            case .ready: Text("Saved on this Mac")
+            case .ready: Text(sourceStatus)
             case .unavailable: Text("Database unavailable")
             }
         }
@@ -128,10 +128,27 @@ struct PanelView: View {
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
     }
 
+    private var isHealthy: Bool {
+        guard model.connection == .ready else { return false }
+        switch model.linear.state {
+        case .needsKeychain, .badKey, .failing: return false
+        case .off, .connecting, .working: return true
+        }
+    }
+
+    private var sourceStatus: String {
+        switch model.linear.state {
+        case .off: "Saved on this Mac"
+        case .connecting: "Connecting to Linear"
+        case .working: model.linear.summary
+        case .needsKeychain, .badKey, .failing: model.linear.summary
+        }
+    }
+
     @ViewBuilder private var toast: some View {
         if let pending = model.snapshot.pending, model.undoSeconds > 0 {
             HStack {
-                Text(message(pending.status))
+                Text(message(pending))
                 Spacer()
                 Button("Undo \(model.undoSeconds)") { model.undo() }
                     .buttonStyle(.plain)
@@ -148,10 +165,10 @@ struct PanelView: View {
         }
     }
 
-    private func message(_ status: Status) -> String {
-        switch status {
+    private func message(_ pending: PendingAction) -> String {
+        switch pending.status {
         case .done: "Done"
-        case .removed: "Deleted"
+        case .removed: pending.source == .linear ? "Hidden here. Linear is unchanged." : "Deleted"
         case .snoozed: "Snoozed"
         case .open: "Reopened"
         }

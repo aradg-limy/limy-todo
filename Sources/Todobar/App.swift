@@ -76,6 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self, selector: #selector(woke), name: NSWorkspace.didWakeNotification, object: nil)
         drawBadge()
         model.start()
+        if CommandLine.arguments.contains("--snapshot") { return }
+        Task { await model.linear.start() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -93,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func woke() {
         model.start()
+        model.linear.sync()
     }
 
     @objc private func clicked() {
@@ -103,8 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func drawBadge() {
         withObservationTracking {
             let count = model.badge
-            let down = model.isUnavailable
-            let label = "Todos, \(count) open" + (down ? ", database unavailable" : "")
+            let down = model.isUnavailable || model.linear.needsAttention
+            let label = "Todos, \(count) open" + (down ? ", needs attention" : "")
             item?.button?.image = NSImage(
                 systemSymbolName: down ? "exclamationmark.square" : "checkmark.square",
                 accessibilityDescription: label)

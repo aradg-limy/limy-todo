@@ -25,6 +25,30 @@ enum Migrations {
               expires_at timestamptz not null
             )
             """,
-        ]
+        ],
+        [
+            "alter table todos add column planned boolean not null default false",
+            """
+            create table linear_issues (
+              todo_id uuid primary key references todos (id) on delete cascade,
+              issue_id text not null unique,
+              identifier text not null,
+              url text not null,
+              team_id text not null,
+              state_id text not null,
+              state_name text not null,
+              state_type text not null,
+              priority integer not null
+            )
+            """,
+            """
+            create table source_health (
+              source text primary key,
+              last_success timestamptz,
+              failing_since timestamptz,
+              problem text
+            )
+            """,
+        ],
     ]
 }

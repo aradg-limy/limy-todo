@@ -92,33 +92,44 @@ public final class TodoStore: Sendable {
             var snapshot = Snapshot()
             let rows = try await client.query(
                 """
-                select id, source, title, status, snoozed_until, created_at, closed_at
-                from todos
-                where status in ('open', 'snoozed', 'removed')
-                   or (status = 'done' and closed_at >= \(today))
-                order by created_at, id
+                select t.id, t.source, t.title, t.status, t.snoozed_until, t.created_at, t.closed_at,
+                       t.planned, l.identifier, l.url, l.state_name, l.state_type, l.priority
+                from todos t left join linear_issues l on l.todo_id = t.id
+                where t.status in ('open', 'snoozed', 'removed')
+                   or (t.status = 'done' and t.closed_at >= \(today))
+                order by t.created_at, t.id
                 """, logger: logger)
             for try await row in rows.decode(
-                (UUID, String, String, String, Date?, Date, Date?).self) {
+                (UUID, String, String, String, Date?, Date, Date?,
+                 Bool, String?, String?, String?, String?, Int?).self) {
                 guard let source = Source(rawValue: row.1), let status = Status(rawValue: row.3) else {
                     throw StoreError.unreadable("todo \(row.0)")
                 }
+                var issue: IssueInfo?
+                if let identifier = row.8, let url = row.9, let name = row.10, let type = row.11,
+                    let priority = row.12 {
+                    issue = IssueInfo(
+                        identifier: identifier, url: url, stateName: name, stateType: type,
+                        priority: priority)
+                }
                 snapshot.todos.append(Todo(
                     id: row.0, source: source, title: row.2, status: status,
-                    snoozedUntil: row.4, createdAt: row.5, closedAt: row.6))
+                    snoozedUntil: row.4, createdAt: row.5, closedAt: row.6,
+                    planned: row.7, issue: issue))
             }
             let pending = try await client.query(
                 """
-                select p.todo_id, t.status, p.expires_at
+                select p.todo_id, t.source, t.status, p.expires_at
                 from pending_actions p join todos t on t.id = p.todo_id
                 where p.expires_at > \(now)
                 order by p.expires_at desc limit 1
                 """, logger: logger)
-            for try await row in pending.decode((UUID, String, Date).self) {
-                guard let status = Status(rawValue: row.1) else {
+            for try await row in pending.decode((UUID, String, String, Date).self) {
+                guard let source = Source(rawValue: row.1), let status = Status(rawValue: row.2) else {
                     throw StoreError.unreadable("pending action \(row.0)")
                 }
-                snapshot.pending = PendingAction(todoID: row.0, status: status, expiresAt: row.2)
+                snapshot.pending = PendingAction(
+                    todoID: row.0, source: source, status: status, expiresAt: row.3)
             }
             return snapshot
         }
@@ -205,8 +216,32 @@ public final class TodoStore: Sendable {
             """)
     }
 
+    public func setPlanned(_ id: UUID, _ planned: Bool) async throws {
+        try await run("update todos set planned = \(planned) where id = \(id)")
+    }
+
+    func perform(_ queries: [PostgresQuery]) async throws {
+        let logger = self.logger
+        try await bounded { client in
+            try await client.withTransaction(logger: logger) { connection in
+                for query in queries { try await connection.query(query, logger: logger) }
+            }
+        }
+    }
+
+    func strings(_ query: PostgresQuery) async throws -> [String] {
+        let logger = self.logger
+        return try await bounded { client in
+            var values: [String] = []
+            for try await value in try await client.query(query, logger: logger).decode(String.self) {
+                values.append(value)
+            }
+            return values
+        }
+    }
+
     @discardableResult
-    private func run(_ query: PostgresQuery) async throws -> Bool {
+    func run(_ query: PostgresQuery) async throws -> Bool {
         let logger = self.logger
         return try await bounded { client in
             var changed = false
