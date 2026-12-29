@@ -17,13 +17,21 @@ final class LinearConnector {
 
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onTrouble: ((String) -> Void)?
+    @ObservationIgnored var onRefusal: ((LinearRefusal) -> Void)?
     @ObservationIgnored private var hasWarned = false
     @ObservationIgnored private let store: TodoStore
     @ObservationIgnored private var secrets = Secrets()
     @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var sleeper: Task<Void, Never>?
+    @ObservationIgnored private var pokes = 0
+    @ObservationIgnored private var nextRun = Date.distantPast
+    @ObservationIgnored private var blockedUntil = Date.distantPast
+    @ObservationIgnored private let transport: LinearClient.Transport
+    private static let interval = 60.0
 
-    init(store: TodoStore) {
+    init(store: TodoStore, transport: @escaping LinearClient.Transport = LinearClient.network) {
         self.store = store
+        self.transport = transport
     }
 
     var isConnected: Bool { state != .off && state != .needsKeychain && secrets.linear != nil }
@@ -55,12 +63,12 @@ final class LinearConnector {
             state = .needsKeychain
             return
         }
-        guard secrets.linear != nil else {
+        guard let key = secrets.linear else {
             state = .off
             return
         }
         state = .connecting
-        sync()
+        begin(key: key)
     }
 
     func connect() async {
@@ -70,13 +78,13 @@ final class LinearConnector {
         state = .connecting
         connectProblem = nil
         do {
-            _ = try await LinearClient(key: key).viewer()
+            _ = try await LinearClient(key: key, transport: transport).viewer()
             var updated = secrets
             updated.linear = key
             try await Keychain.save(updated)
             secrets = updated
             keyDraft = ""
-            sync()
+            begin(key: key)
         } catch {
             state = before
             connectProblem = switch error {
@@ -102,42 +110,95 @@ final class LinearConnector {
             try await store.forgetLinear()
         } catch {
             connectProblem = "Couldn't disconnect fully. Try again."
+            if let key = secrets.linear { begin(key: key) }
         }
         onChange?()
     }
 
     func sync() {
-        guard let key = secrets.linear else { return }
+        if state == .badKey, let key = secrets.linear { return begin(key: key) }
+        nextRun = .now
+        changed()
+    }
+
+    func changed() {
+        pokes += 1
+        sleeper?.cancel()
+    }
+
+    func stop() async {
         loop?.cancel()
-        let job = LinearSync(client: LinearClient(key: key), store: store)
+        await loop?.value
+    }
+
+    func begin(key: String) {
+        let previous = loop
+        previous?.cancel()
+        sleeper?.cancel()
+        nextRun = .now
+        blockedUntil = .distantPast
+        let job = LinearSync(client: LinearClient(key: key, transport: transport), store: store)
         loop = Task { [weak self] in
+            await previous?.value
             var failures = 0
             while !Task.isCancelled {
-                var pause = 60.0
-                do {
-                    try await job.run()
-                    try await self?.succeeded()
-                    failures = 0
-                } catch is CancellationError {
-                    return
-                } catch LinearError.unauthorized {
-                    self?.state = .badKey
-                    self?.failed("Linear refused the key")
-                    return
-                } catch LinearError.rateLimited(let seconds) {
-                    pause = seconds
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    failures += 1
-                    pause = min(15 * pow(2, Double(min(failures, 6))), 600)
-                    if error is LinearError || error is URLError {
-                        self?.state = .failing("Linear can't be reached")
-                        self?.failed("Linear can't be reached")
-                    }
-                }
-                try? await Task.sleep(for: .seconds(pause), tolerance: .seconds(5))
+                guard let self, await self.step(job, &failures) else { return }
+                await self.rest()
             }
         }
+    }
+
+    private func step(_ job: LinearSync, _ failures: inout Int) async -> Bool {
+        guard Date.now >= blockedUntil else { return true }
+        let isFull = Date.now >= nextRun
+        if isFull { nextRun = .distantFuture }
+        var pause = Self.interval
+        do {
+            try await job.sendChanges { [weak self] in await self?.refused($0) }
+            if isFull {
+                try await job.run()
+                try await succeeded()
+            } else {
+                onChange?()
+            }
+            failures = 0
+        } catch is CancellationError {
+            return false
+        } catch LinearError.unauthorized {
+            state = .badKey
+            failed("Linear refused the key")
+            return false
+        } catch LinearError.rateLimited(let seconds) {
+            pause = seconds
+            blockedUntil = .now.addingTimeInterval(seconds)
+        } catch {
+            guard !Task.isCancelled else { return false }
+            failures += 1
+            pause = min(15 * pow(2, Double(min(failures, 6))), 600)
+            blockedUntil = .now.addingTimeInterval(min(pause, 30))
+            if error is LinearError || error is URLError {
+                state = .failing("Linear can't be reached")
+                failed("Linear can't be reached")
+            }
+        }
+        nextRun = min(nextRun, .now.addingTimeInterval(pause))
+        return true
+    }
+
+    private func refused(_ refusal: LinearRefusal) {
+        onRefusal?(refusal)
+        onChange?()
+    }
+
+    private func rest() async {
+        let seen = pokes
+        let due = (try? await store.nextLinearChange()) ?? nil
+        let next = max(min(nextRun, due ?? .distantFuture), blockedUntil)
+        let wait = max(next.timeIntervalSinceNow, 0.2)
+        guard !Task.isCancelled, seen == pokes else { return }
+        let nap = Task { _ = try? await Task.sleep(for: .seconds(wait), tolerance: .seconds(min(wait / 10, 5))) }
+        sleeper = nap
+        await withTaskCancellationHandler { await nap.value } onCancel: { nap.cancel() }
     }
 
     private func succeeded() async throws {

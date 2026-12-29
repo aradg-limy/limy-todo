@@ -94,25 +94,27 @@ public final class TodoStore: Sendable {
             let rows = try await client.query(
                 """
                 select t.id, t.source, t.title, t.status, t.snoozed_until, t.created_at, t.closed_at,
-                       t.planned, to_jsonb(l)::text, to_jsonb(m)::text, m.starts_at, m.ends_at
+                       t.planned, to_jsonb(l)::text, c.todo_id is not null, to_jsonb(m)::text, m.starts_at,
+                       m.ends_at
                 from todos t
                 left join linear_issues l on l.todo_id = t.id
+                left join linear_changes c on c.todo_id = t.id
                 left join meetings m on m.todo_id = t.id
                 where (t.status in ('open', 'snoozed', 'removed')
-                       or (t.status = 'done' and t.closed_at >= \(today)))
+                       or (t.status = 'done' and (t.closed_at >= \(today) or c.todo_id is not null)))
                   and (l.todo_id is null or l.in_scope)
                   and (m.todo_id is null or (m.starts_at < \(tomorrow) and m.ends_at > \(today)))
                 order by t.created_at, t.id
                 """, logger: logger)
             for try await row in rows.decode(
                 (UUID, String, String, String, Date?, Date, Date?,
-                 Bool, String?, String?, Date?, Date?).self) {
+                 Bool, String?, Bool, String?, Date?, Date?).self) {
                 guard let source = Source(rawValue: row.1), let status = Status(rawValue: row.3) else {
                     throw StoreError.unreadable("todo \(row.0)")
                 }
-                let issue = try row.8.map { try IssueRow.decode($0).info }
+                let issue = try row.8.map { try IssueRow.decode($0).info(isWaiting: row.9) }
                 var meeting: MeetingInfo?
-                if let text = row.9, let start = row.10, let end = row.11 {
+                if let text = row.10, let start = row.11, let end = row.12 {
                     let found = try MeetingRow.decode(text)
                     meeting = MeetingInfo(
                         key: found.event_key, startsAt: start, endsAt: end, joinURL: found.join_url,
@@ -173,16 +175,22 @@ public final class TodoStore: Sendable {
     }
 
     @discardableResult
-    public func undo(_ id: UUID) async throws -> Bool {
-        try await run(
+    public func undo(_ id: UUID, now: Date = .now) async throws -> Bool {
+        let sending = now.addingTimeInterval(Self.undoWindow)
+        return try await run(
             """
-            with undone as (delete from pending_actions where todo_id = \(id) returning *)
+            with undone as (
+              delete from pending_actions where todo_id = \(id) returning *
+            ), old as (
+              select id, status from todos where id = \(id) for update
+            )
             update todos t
             set status = u.previous_status,
                 snoozed_until = u.previous_snoozed_until,
                 closed_at = u.previous_closed_at
-            from undone u where t.id = u.todo_id
-            returning t.id
+            from undone u join old on old.id = u.todo_id
+            where t.id = u.todo_id
+            returning t.id, queue_linear_change(t.id, old.status, t.status, \(sending), false)
             """)
     }
 
@@ -201,10 +209,18 @@ public final class TodoStore: Sendable {
     private func change(_ id: UUID, to status: Status, until: Date?, now: Date) async throws -> Bool {
         let closed: Date? = status == .done || status == .removed ? now : nil
         let expires = now.addingTimeInterval(Self.undoWindow)
+        let cancelOnly = status == .removed || status == .snoozed
         return try await run(
             """
             with old as (
-              select * from todos where id = \(id) and status <> \(status.rawValue) for update
+              select * from todos
+              where id = \(id) and status <> \(status.rawValue)
+                and not (
+                  (status = 'done' or \(status.rawValue) = 'done')
+                  and exists (
+                    select 1 from linear_issues l
+                    where l.todo_id = todos.id and not l.assigned_to_me))
+              for update
             ), saved as (
               insert into pending_actions
                 (todo_id, previous_status, previous_snoozed_until, previous_closed_at, expires_at)
@@ -218,7 +234,7 @@ public final class TodoStore: Sendable {
             update todos t
             set status = \(status.rawValue), snoozed_until = \(until), closed_at = \(closed)
             from old where t.id = old.id
-            returning t.id
+            returning t.id, queue_linear_change(t.id, old.status, t.status, \(expires), \(cancelOnly))
             """)
     }
 
@@ -314,17 +330,17 @@ private struct IssueRow: Decodable {
     let identifier, url, state_name, state_type: String
     let priority: Int
     let has_cycle, assigned_to_me: Bool
-    let assignee_name: String?
+    let assignee_name, problem: String?
 
     static func decode(_ text: String) throws -> IssueRow {
         try JSONDecoder().decode(IssueRow.self, from: Data(text.utf8))
     }
 
-    var info: IssueInfo {
+    func info(isWaiting: Bool) -> IssueInfo {
         IssueInfo(
             identifier: identifier, url: url, stateName: state_name, stateType: state_type,
             priority: priority, hasCycle: has_cycle, assignedToMe: assigned_to_me,
-            assigneeName: assignee_name)
+            assigneeName: assignee_name, isWaiting: isWaiting, problem: problem)
     }
 }
 

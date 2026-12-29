@@ -5,6 +5,8 @@ public struct LinearIssue: Sendable, Equatable, Codable {
         public let id: String
         public let name: String
         public let type: String
+
+        var isClosed: Bool { ["completed", "canceled", "duplicate"].contains(type) }
     }
     public struct Reference: Sendable, Equatable, Codable {
         public let id: String
@@ -31,6 +33,8 @@ public struct LinearIssue: Sendable, Equatable, Codable {
     public let trashed: Bool?
     public let archivedAt: String?
     public let completedAt: String?
+
+    var isClosed: Bool { state.isClosed }
 
     func belongs(to user: String) -> Bool {
         assignee?.id == user || creator?.id == user
@@ -126,6 +130,79 @@ public struct LinearClient: Sendable {
             found += try await send(query, ["ids": part], Page.self).issues.nodes
         }
         return found
+    }
+
+    struct Target: Sendable {
+        let issue: LinearIssue
+        let states: [WorkflowState]
+
+        func state(for goal: LinearChange.Goal, remembered: String?) -> WorkflowState? {
+            let ordered = states.sorted { ($0.position, $0.id) < ($1.position, $1.id) }
+            if goal == .done { return ordered.first { $0.type == "completed" } }
+            let open = ordered.filter { ["triage", "backlog", "unstarted", "started"].contains($0.type) }
+            return open.first { $0.id == remembered } ?? open.first { $0.type == "unstarted" }
+                ?? open.first { $0.type == "backlog" }
+        }
+    }
+
+    struct WorkflowState: Sendable, Decodable {
+        let id, name, type: String
+        let position: Double
+    }
+
+    func target(id: String) async throws -> Target? {
+        struct Answer: Decodable {
+            struct Issues: Decodable { let nodes: [Node] }
+            struct Node: Decodable {
+                struct Team: Decodable {
+                    struct States: Decodable { let nodes: [WorkflowState] }
+                    let states: States
+                }
+                let issue: LinearIssue
+                let team: Team
+
+                enum Key: String, CodingKey { case team }
+
+                init(from decoder: any Decoder) throws {
+                    issue = try LinearIssue(from: decoder)
+                    team = try decoder.container(keyedBy: Key.self).decode(Team.self, forKey: .team)
+                }
+            }
+            let issues: Issues
+        }
+        let query = """
+            query Target($ids: [ID!]!) {
+              issues(first: 1, includeArchived: true, filter: { id: { in: $ids } }) {
+                nodes { ...F team { states(first: 100) { nodes { id name type position } } } }
+              }
+            }
+            \(Self.fields)
+            """
+        let found = try await send(query, ["ids": [id]], Answer.self).issues.nodes.first
+        return found.map { Target(issue: $0.issue, states: $0.team.states.nodes) }
+    }
+
+    func move(id: String, to state: String) async throws -> LinearIssue.State {
+        struct Answer: Decodable {
+            struct Payload: Decodable {
+                struct Issue: Decodable { let state: LinearIssue.State }
+                let success: Bool
+                let issue: Issue?
+            }
+            let issueUpdate: Payload
+        }
+        let query = """
+            mutation Move($id: String!, $state: String!) {
+              issueUpdate(id: $id, input: { stateId: $state }) {
+                success issue { state { id name type } }
+              }
+            }
+            """
+        let answer = try await send(query, ["id": id, "state": state], Answer.self).issueUpdate
+        guard answer.success, let issue = answer.issue else {
+            throw LinearError.rejected("The change was not accepted")
+        }
+        return issue.state
     }
 
     private struct Page: Decodable {

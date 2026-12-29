@@ -76,5 +76,53 @@ enum Migrations {
             """,
             "create table hidden_calendars (calendar_id text primary key)",
         ],
+        [
+            """
+            alter table linear_issues
+              add column reopen_state_id text,
+              add column settled_at timestamptz,
+              add column problem text
+            """,
+            """
+            create table linear_changes (
+              todo_id uuid primary key references linear_issues (todo_id) on delete cascade,
+              token uuid not null default gen_random_uuid(),
+              goal text not null check (goal in ('done', 'open')),
+              base_state_id text not null,
+              base_state_type text not null,
+              send_after timestamptz not null,
+              attempts integer not null default 0,
+              sent_state_id text,
+              sent_at timestamptz
+            )
+            """,
+            """
+            create function queue_linear_change(
+              todo uuid, was text, becomes text, send_at timestamptz, cancel_only boolean
+            ) returns boolean language plpgsql as $$
+            declare
+              wanted text := case when becomes = 'done' then 'done' else 'open' end;
+            begin
+              update linear_issues set problem = null where todo_id = todo and problem is not null;
+              if (was = 'done') = (becomes = 'done') then
+                return false;
+              end if;
+              delete from linear_changes
+              where todo_id = todo and goal <> wanted and (cancel_only or sent_state_id is null);
+              if found or cancel_only then
+                return false;
+              end if;
+              insert into linear_changes (todo_id, goal, base_state_id, base_state_type, send_after)
+              select todo_id, wanted, state_id, state_type, send_at
+              from linear_issues where todo_id = todo and assigned_to_me
+              on conflict (todo_id) do update
+              set token = excluded.token, goal = excluded.goal,
+                  base_state_id = excluded.base_state_id, base_state_type = excluded.base_state_type,
+                  send_after = excluded.send_after, attempts = 0, sent_at = null;
+              return found;
+            end
+            $$
+            """,
+        ],
     ]
 }

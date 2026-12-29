@@ -26,11 +26,14 @@ import TodoCore
         return false
     }
 
-    func with(_ body: (AppModel, String) async throws -> Void) async throws {
+    func with(
+        _ transport: @escaping LinearClient.Transport = LinearClient.network,
+        _ body: (AppModel, String) async throws -> Void
+    ) async throws {
         let name = "m_" + UUID().uuidString.replacing("-", with: "").lowercased()
         try await admin("create database \(name)")
         let store = TodoStore(socketPath: Self.socket, database: name, timeout: .seconds(1))
-        let model = AppModel(store: store)
+        let model = AppModel(store: store, transport: transport)
         model.start()
         #expect(await eventually { model.connection == .ready })
         do { try await body(model, name) } catch {

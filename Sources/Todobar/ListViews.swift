@@ -90,17 +90,17 @@ struct TodoRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 4) {
-                if let issue = todo.issue {
-                    Image(systemName: isDone ? "checkmark.circle.fill"
-                        : issue.stateType == "started" ? "circle.lefthalf.filled" : "circle.dashed")
+                if let issue = todo.issue, !issue.assignedToMe {
+                    Image(systemName: isDone ? "checkmark.circle.fill" : "circle.dashed")
                         .font(.system(size: 16, weight: .light))
                         .foregroundStyle(Theme.soft)
                         .frame(width: 30, height: 34)
-                        .help("Read-only for now. Change the status in Linear.")
+                        .help("Not assigned to you, so it can't be ticked off here.")
                         .accessibilityLabel(issue.stateName)
                 } else {
                     Button { model.toggle(todo) } label: {
-                        Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
+                        Image(systemName: isDone ? "checkmark.circle.fill"
+                            : todo.issue?.stateType == "started" ? "circle.lefthalf.filled" : "circle")
                             .font(.system(size: 18, weight: .light))
                             .foregroundStyle(Theme.soft)
                             .frame(width: 30, height: 34)
@@ -120,6 +120,11 @@ struct TodoRow: View {
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(subtitle).font(.system(size: 13)).foregroundStyle(Theme.soft)
+                        if let problem = todo.issue?.problem {
+                            Text(problem).font(.system(size: 13)).foregroundStyle(Theme.accent)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -148,6 +153,7 @@ struct TodoRow: View {
             return "\(start) to \(end)" + (meeting.answered ? "" : ", not answered")
         }
         if let issue = todo.issue {
+            if issue.isWaiting { return "\(issue.identifier), not sent to Linear yet" }
             let owner = issue.assignedToMe ? "" : ", " + (issue.assigneeName.map { "assigned to " + $0 } ?? "unassigned")
             return "\(issue.identifier), \(issue.stateName)" + owner + (todo.planned ? ", planned for today" : "")
         }
@@ -192,7 +198,7 @@ struct TodoRow: View {
                     ChipButton(title: "Snooze") {
                         model.snoozing = model.snoozing == todo.id ? nil : todo.id
                     }
-                } else if todo.meeting == nil, todo.issue == nil || todo.status == .snoozed {
+                } else if todo.meeting == nil, todo.issue?.assignedToMe != false || todo.status == .snoozed {
                     ChipButton(title: "Back to open") { model.reopen(todo) }
                 }
                 if todo.issue == nil, todo.meeting == nil {
@@ -251,7 +257,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             section("Sources")
             line("Slack", "Coming later")
-            LinearSettings(linear: model.linear)
+            LinearSettings(linear: model.linear, waiting: model.waitingChanges)
             CalendarSettings(calendar: model.calendar)
             section("General")
             HStack {
@@ -300,13 +306,15 @@ struct SettingsView: View {
 
 struct LinearSettings: View {
     @Bindable var linear: LinearConnector
+    let waiting: Int
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Linear")
-                    Text(linear.isConnected ? "\(linear.summary). Read-only for now." : linear.summary)
+                    Text(waiting == 0 ? linear.summary
+                        : "\(linear.summary). \(waiting) not sent yet.")
                         .font(.system(size: 13)).foregroundStyle(Theme.soft)
                 }
                 Spacer()

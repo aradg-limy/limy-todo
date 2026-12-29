@@ -15,6 +15,7 @@ final class AppModel {
     private(set) var connection = Connection.starting
     private(set) var now = Date.now
     private(set) var actionError: String?
+    private(set) var refusals: [LinearRefusal] = []
     var screen = Screen.today
     var draft = ""
     var search: String?
@@ -44,12 +45,17 @@ final class AppModel {
     @ObservationIgnored private var last: Task<Void, Never>?
     @ObservationIgnored private var adding: (title: String, id: UUID)?
 
-    init(store: TodoStore) {
+    init(store: TodoStore, transport: @escaping LinearClient.Transport = LinearClient.network) {
         self.store = store
-        self.linear = LinearConnector(store: store)
+        self.linear = LinearConnector(store: store, transport: transport)
         self.calendar = CalendarConnector(store: store)
         linear.onChange = { [weak self] in self?.start() }
         linear.onTrouble = { [weak self] in self?.calendar.notifier.trouble("Linear", $0) }
+        linear.onRefusal = { [weak self] refusal in
+            self?.refusals.removeAll { $0.title == refusal.title }
+            self?.refusals.append(refusal)
+            self?.calendar.notifier.refused(refusal)
+        }
         calendar.onChange = { [weak self] in self?.start() }
     }
 
@@ -66,6 +72,7 @@ final class AppModel {
     }
     var doneTodos: [Todo] { done.filter { $0.source != .meeting } }
     var hasNothingLeft: Bool { !open.contains { !hasEnded($0) } }
+    var waitingChanges: Int { snapshot.todos.count { $0.issue?.isWaiting == true } }
     func hasEnded(_ todo: Todo) -> Bool { todo.meeting.map { $0.endsAt <= now } ?? false }
     var mine: [Todo] { open.filter { $0.source == .mine } }
     var activeIssues: [Todo] { issues.filter { $0.issue?.isActive == true } }
@@ -170,6 +177,7 @@ final class AppModel {
             }
             revision += 1
             start()
+            linear.changed()
             if calendar.isConnected { try? await calendar.remind() }
         }
     }
@@ -187,6 +195,7 @@ final class AppModel {
     }
 
     func toggle(_ todo: Todo) {
+        guard todo.issue?.assignedToMe != false else { return }
         if todo.status == .done { return reopen(todo) }
         close(todo)
         perform { try await $0.complete(todo.id) }
@@ -244,6 +253,7 @@ final class AppModel {
         screen = .today
         search = nil
         actionError = nil
+        refusals = []
     }
 
     func undoFromKeyboard() -> Bool {

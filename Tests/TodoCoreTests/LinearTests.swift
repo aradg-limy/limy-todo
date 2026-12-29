@@ -20,18 +20,75 @@ final class FakeLinear: Sendable {
         var failFromPage: Int?
         var headers: [String: String] = [:]
         var requests: [Request] = []
+        var moves: [[String]] = []
+        var moveError: (code: String, message: String)?
+        var moveStatus = 200
+        var isOffline = false
+        var onMove: (@Sendable () async throws -> Void)?
     }
 
     let state = Mutex(State())
 
     var client: LinearClient {
-        LinearClient(key: "sample-key") { [self] request in try answer(request) }
+        LinearClient(key: "sample-key") { [self] request in try await reply(request) }
     }
 
     func set(_ open: [LinearIssue], others: [LinearIssue] = []) {
         state.withLock {
             $0.open = open
             $0.all = Dictionary(uniqueKeysWithValues: (open + others).map { ($0.id, $0) })
+        }
+    }
+
+    static var states: [[String: Any]] { [
+        ["id": "s-backlog", "name": "Backlog", "type": "backlog", "position": 0],
+        ["id": "s-unstarted", "name": "Todo", "type": "unstarted", "position": 1],
+        ["id": "s-started", "name": "In Progress", "type": "started", "position": 2],
+        ["id": "s-review", "name": "In Review", "type": "started", "position": 1002],
+        ["id": "s-released", "name": "Released", "type": "completed", "position": 9],
+        ["id": "s-completed", "name": "Done", "type": "completed", "position": 3],
+        ["id": "s-canceled", "name": "Canceled", "type": "canceled", "position": 4],
+    ] }
+
+    private func reply(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        if state.withLock({ $0.isOffline }) { throw URLError(.notConnectedToInternet) }
+        let text = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        if text.contains("mutation Move") {
+            if let hook = state.withLock({ $0.onMove }) { try await hook() }
+            return try move(request)
+        }
+        return try answer(request)
+    }
+
+    private func move(_ request: URLRequest) throws -> (Data, URLResponse) {
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        let variables = body?["variables"] as? [String: String] ?? [:]
+        let id = variables["id"] ?? "", next = variables["state"] ?? ""
+        return try state.withLock { state in
+            state.moves.append([id, next])
+            var payload: [String: Any] = [:]
+            if let error = state.moveError {
+                payload["errors"] = [["message": error.message, "extensions": ["code": error.code]]]
+            } else if state.moveStatus == 200 {
+                let found = Self.states.first { $0["id"] as? String == next } ?? [:]
+                let type = found["type"] as? String ?? "", name = found["name"] as? String ?? ""
+                if let old = state.all[id] {
+                    let moved = LinearIssue(
+                        id: old.id, identifier: old.identifier, title: old.title, url: old.url,
+                        priority: old.priority, state: .init(id: next, name: name, type: type),
+                        team: old.team, assignee: old.assignee, creator: old.creator, cycle: old.cycle,
+                        trashed: old.trashed, archivedAt: old.archivedAt, completedAt: nil)
+                    state.all[id] = moved
+                    state.open.removeAll { $0.id == id }
+                    if !moved.isClosed { state.open.append(moved) }
+                }
+                payload["data"] = ["issueUpdate": [
+                    "success": true, "issue": ["state": ["id": next, "name": name, "type": type]],
+                ]]
+            }
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: state.moveStatus, httpVersion: nil, headerFields: nil)!
+            return (try JSONSerialization.data(withJSONObject: payload), response)
         }
     }
 
@@ -55,11 +112,17 @@ final class FakeLinear: Sendable {
             } else if parsed.query.contains("query Me") {
                 payload["data"] = ["viewer": ["id": "me", "name": "Sample"]]
             } else {
-                let missing = parsed.query.contains("query Missing")
+                let isTarget = parsed.query.contains("query Target")
+                let missing = parsed.query.contains("query Missing") || isTarget
                 let source = missing ? parsed.ids.compactMap { state.all[$0] } : state.open
                 let end = missing ? source.count : min(start + state.pageSize, source.count)
-                let nodes = try JSONSerialization.jsonObject(
+                var nodes = try JSONSerialization.jsonObject(
                     with: JSONEncoder().encode(Array(source[(missing ? 0 : start)..<end])))
+                if isTarget, let plain = nodes as? [[String: Any]] {
+                    nodes = plain.map {
+                        $0.merging(["team": ["id": "team", "states": ["nodes": Self.states]]]) { $1 }
+                    }
+                }
                 payload["data"] = ["issues": [
                     "nodes": nodes,
                     "pageInfo": ["hasNextPage": end < source.count, "endCursor": "\(end)"],
@@ -78,11 +141,12 @@ final class FakeLinear: Sendable {
     func issue(
         _ id: String, _ title: String = "Fix login", type: String = "started", assignee: String? = "me",
         creator: String = "someone", cycle: LinearIssue.Cycle? = .init(id: "now", isActive: true),
-        trashed: Bool? = nil, archivedAt: String? = nil, completedAt: String? = nil
+        trashed: Bool? = nil, archivedAt: String? = nil, completedAt: String? = nil,
+        stateID: String? = nil
     ) -> LinearIssue {
         LinearIssue(
             id: id, identifier: "ABC-\(id)", title: title, url: "https://linear.app/x/issue/ABC-\(id)",
-            priority: 2, state: .init(id: "s-\(type)", name: type.capitalized, type: type),
+            priority: 2, state: .init(id: stateID ?? "s-\(type)", name: type.capitalized, type: type),
             team: .init(id: "team"), assignee: assignee.map { .init(id: $0, name: $0) },
             creator: .init(id: creator), cycle: cycle, trashed: trashed,
             archivedAt: archivedAt, completedAt: completedAt)

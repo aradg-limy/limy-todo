@@ -63,10 +63,13 @@ public struct IssueInfo: Sendable, Equatable {
     public let hasCycle: Bool
     public let assignedToMe: Bool
     public let assigneeName: String?
+    public let isWaiting: Bool
+    public let problem: String?
 
     public init(
         identifier: String, url: String, stateName: String, stateType: String, priority: Int,
-        hasCycle: Bool = false, assignedToMe: Bool = true, assigneeName: String? = nil
+        hasCycle: Bool = false, assignedToMe: Bool = true, assigneeName: String? = nil,
+        isWaiting: Bool = false, problem: String? = nil
     ) {
         self.identifier = identifier
         self.url = url
@@ -76,9 +79,11 @@ public struct IssueInfo: Sendable, Equatable {
         self.hasCycle = hasCycle
         self.assignedToMe = assignedToMe
         self.assigneeName = assigneeName
+        self.isWaiting = isWaiting
+        self.problem = problem
     }
 
-    public var isActive: Bool { stateType == "started" || stateType == "unstarted" }
+    public var isActive: Bool { stateType != "backlog" && stateType != "triage" }
 }
 
 public struct PendingAction: Sendable, Equatable {

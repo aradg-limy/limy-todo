@@ -2,8 +2,8 @@ import Foundation
 import PostgresNIO
 
 public struct LinearSync: Sendable {
-    private let client: LinearClient
-    private let store: TodoStore
+    let client: LinearClient
+    let store: TodoStore
 
     public init(client: LinearClient, store: TodoStore) {
         self.client = client
@@ -21,7 +21,7 @@ public struct LinearSync: Sendable {
 
         var changed = open
         var outOfScope: [String] = []
-        var finished: [String: Date] = [:]
+        var finished: [FinishedIssue] = []
         var gone: [String] = []
         for id in missing {
             guard let issue = found[id], issue.trashed != true, issue.belongs(to: me.id) else {
@@ -29,7 +29,8 @@ public struct LinearSync: Sendable {
                 continue
             }
             if issue.state.type == "completed" {
-                finished[id] = Self.date(issue.completedAt) ?? now
+                finished.append(FinishedIssue(
+                    id: id, state: issue.state, date: Self.date(issue.completedAt) ?? now))
             } else if issue.archivedAt != nil || ["canceled", "duplicate"].contains(issue.state.type) {
                 gone.append(id)
             } else if issue.isInScope(for: me.id) {
@@ -47,6 +48,12 @@ public struct LinearSync: Sendable {
     }
 }
 
+struct FinishedIssue: Sendable {
+    let id: String
+    let state: LinearIssue.State
+    let date: Date
+}
+
 extension TodoStore {
     func trackedIssueIDs() async throws -> [String] {
         try await strings(
@@ -57,7 +64,7 @@ extension TodoStore {
     }
 
     func applyLinear(
-        open: [LinearIssue], me: String, finished: [String: Date], outOfScope: [String],
+        open: [LinearIssue], me: String, finished: [FinishedIssue], outOfScope: [String],
         gone: [String], now: Date
     ) async throws {
         struct Row: Encodable {
@@ -75,7 +82,12 @@ extension TodoStore {
                 assigned_to_me: $0.assignee?.id == me, assignee_name: $0.assignee?.name)
         }
         let json = String(decoding: try JSONEncoder().encode(rows), as: UTF8.self)
+        let settling = now.addingTimeInterval(-LinearSync.settleTime)
         var queries: [PostgresQuery] = [
+            """
+            select t.id from todos t join linear_issues l on l.todo_id = t.id
+            order by t.id for update of t
+            """,
             """
             with incoming as (
               select * from jsonb_to_recordset(\(json)::text::jsonb) as x(
@@ -107,23 +119,40 @@ extension TodoStore {
               set identifier = i.identifier, url = i.url, team_id = i.team_id, state_id = i.state_id,
                   state_name = i.state_name, state_type = i.state_type, priority = i.priority,
                   has_cycle = i.has_cycle, assigned_to_me = i.assigned_to_me,
-                  assignee_name = i.assignee_name, in_scope = true
+                  assignee_name = i.assignee_name, in_scope = true,
+                  problem = case
+                    when l.state_id <> i.state_id or (i.assigned_to_me and not l.assigned_to_me)
+                    then null else l.problem end
               from incoming i where l.issue_id = i.issue_id
-              returning l.todo_id, i.title
+              returning l.todo_id, i.title,
+                exists (select 1 from linear_changes c where c.todo_id = l.todo_id)
+                  or coalesce(l.settled_at > \(settling), false) as held
             )
             update todos t
             set title = r.title,
-                status = case when t.status = 'done' then 'open' else t.status end,
-                closed_at = case when t.status = 'done' then null else t.closed_at end
+                status = case when t.status = 'done' and not r.held then 'open' else t.status end,
+                closed_at = case when t.status = 'done' and not r.held then null else t.closed_at end
             from refreshed r where t.id = r.todo_id
             """,
         ]
-        for (id, date) in finished.sorted(by: { $0.key < $1.key }) {
+        for issue in finished {
             queries.append(
                 """
-                update todos t set status = 'done', closed_at = \(date), snoozed_until = null
-                from linear_issues l
-                where l.todo_id = t.id and l.issue_id = \(id) and t.status in ('open', 'snoozed')
+                with closed as (
+                  update linear_issues l
+                  set state_id = \(issue.state.id), state_name = \(issue.state.name),
+                      state_type = \(issue.state.type), problem = null,
+                      reopen_state_id = null
+                  where l.issue_id = \(issue.id)
+                    and not exists (select 1 from linear_changes c where c.todo_id = l.todo_id)
+                    and not coalesce(l.settled_at > \(settling), false)
+                  returning l.todo_id
+                ), dropped as (
+                  delete from pending_actions p using closed c, todos o
+                  where p.todo_id = c.todo_id and o.id = c.todo_id and o.status in ('open', 'snoozed')
+                )
+                update todos t set status = 'done', closed_at = \(issue.date), snoozed_until = null
+                from closed where t.id = closed.todo_id and t.status in ('open', 'snoozed')
                 """)
         }
         if !outOfScope.isEmpty {

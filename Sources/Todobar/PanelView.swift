@@ -17,6 +17,10 @@ struct PanelView: View {
             } else if let problem = model.actionError {
                 warning(problem)
             }
+            ForEach(model.refusals.suffix(3), id: \.title) { warning("\($0.title). \($0.reason)") }
+            if model.refusals.count > 3 {
+                warning("\(model.refusals.count - 3) more changes weren't made in Linear.")
+            }
             ScrollView {
                 Group {
                     switch model.screen {
@@ -182,7 +186,10 @@ struct PanelView: View {
     }
 
     private func message(_ pending: PendingAction) -> String {
-        switch pending.status {
+        let isWaiting = model.snapshot.todos.first { $0.id == pending.todoID }?.issue?.isWaiting == true
+        return switch pending.status {
+        case .done where isWaiting: "Marking done in Linear"
+        case .open where isWaiting: "Reopening in Linear"
         case .done: "Done"
         case .removed: removedMessage(pending.source)
         case .snoozed: "Snoozed"
