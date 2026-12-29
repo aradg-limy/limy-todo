@@ -20,10 +20,11 @@ public struct LinearSync: Sendable {
         let found = Dictionary(looked.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         var changed = open
+        var outOfScope: [String] = []
         var finished: [String: Date] = [:]
         var gone: [String] = []
         for id in missing {
-            guard let issue = found[id], issue.trashed != true, issue.assignee?.id == me.id else {
+            guard let issue = found[id], issue.trashed != true, issue.belongs(to: me.id) else {
                 gone.append(id)
                 continue
             }
@@ -31,11 +32,14 @@ public struct LinearSync: Sendable {
                 finished[id] = Self.date(issue.completedAt) ?? now
             } else if issue.archivedAt != nil || ["canceled", "duplicate"].contains(issue.state.type) {
                 gone.append(id)
-            } else {
+            } else if issue.isInScope(for: me.id) {
                 changed.append(issue)
+            } else {
+                outOfScope.append(id)
             }
         }
-        try await store.applyLinear(open: changed, finished: finished, gone: gone, now: now)
+        try await store.applyLinear(
+            open: changed, me: me.id, finished: finished, outOfScope: outOfScope, gone: gone, now: now)
     }
 
     private static func date(_ text: String?) -> Date? {
@@ -53,18 +57,22 @@ extension TodoStore {
     }
 
     func applyLinear(
-        open: [LinearIssue], finished: [String: Date], gone: [String], now: Date
+        open: [LinearIssue], me: String, finished: [String: Date], outOfScope: [String],
+        gone: [String], now: Date
     ) async throws {
         struct Row: Encodable {
             let issue_id, identifier, title, url, team_id, state_id, state_name, state_type: String
             let priority: Int
+            let has_cycle, assigned_to_me: Bool
+            let assignee_name: String?
         }
         let rows = open.map {
             Row(
                 issue_id: $0.id, identifier: $0.identifier,
                 title: $0.title.isEmpty ? $0.identifier : $0.title, url: $0.url,
                 team_id: $0.team.id, state_id: $0.state.id, state_name: $0.state.name,
-                state_type: $0.state.type, priority: $0.priority)
+                state_type: $0.state.type, priority: $0.priority, has_cycle: $0.cycle != nil,
+                assigned_to_me: $0.assignee?.id == me, assignee_name: $0.assignee?.name)
         }
         let json = String(decoding: try JSONEncoder().encode(rows), as: UTF8.self)
         var queries: [PostgresQuery] = [
@@ -72,7 +80,8 @@ extension TodoStore {
             with incoming as (
               select * from jsonb_to_recordset(\(json)::text::jsonb) as x(
                 issue_id text, identifier text, title text, url text, team_id text,
-                state_id text, state_name text, state_type text, priority integer)
+                state_id text, state_name text, state_type text, priority integer,
+                has_cycle boolean, assigned_to_me boolean, assignee_name text)
             ), fresh as materialized (
               select gen_random_uuid() as todo_id, i.* from incoming i
               where not exists (select 1 from linear_issues l where l.issue_id = i.issue_id)
@@ -81,19 +90,24 @@ extension TodoStore {
               select todo_id, 'linear', title, \(now) from fresh
             )
             insert into linear_issues
-              (todo_id, issue_id, identifier, url, team_id, state_id, state_name, state_type, priority)
-            select todo_id, issue_id, identifier, url, team_id, state_id, state_name, state_type, priority
+              (todo_id, issue_id, identifier, url, team_id, state_id, state_name, state_type, priority,
+               has_cycle, assigned_to_me, assignee_name)
+            select todo_id, issue_id, identifier, url, team_id, state_id, state_name, state_type, priority,
+                   has_cycle, assigned_to_me, assignee_name
             from fresh
             """,
             """
             with incoming as (
               select * from jsonb_to_recordset(\(json)::text::jsonb) as x(
                 issue_id text, identifier text, title text, url text, team_id text,
-                state_id text, state_name text, state_type text, priority integer)
+                state_id text, state_name text, state_type text, priority integer,
+                has_cycle boolean, assigned_to_me boolean, assignee_name text)
             ), refreshed as (
               update linear_issues l
               set identifier = i.identifier, url = i.url, team_id = i.team_id, state_id = i.state_id,
-                  state_name = i.state_name, state_type = i.state_type, priority = i.priority
+                  state_name = i.state_name, state_type = i.state_type, priority = i.priority,
+                  has_cycle = i.has_cycle, assigned_to_me = i.assigned_to_me,
+                  assignee_name = i.assignee_name, in_scope = true
               from incoming i where l.issue_id = i.issue_id
               returning l.todo_id, i.title
             )
@@ -111,6 +125,10 @@ extension TodoStore {
                 from linear_issues l
                 where l.todo_id = t.id and l.issue_id = \(id) and t.status in ('open', 'snoozed')
                 """)
+        }
+        if !outOfScope.isEmpty {
+            queries.append(
+                "update linear_issues set in_scope = false where issue_id = any(\(outOfScope))")
         }
         if !gone.isEmpty {
             queries.append(

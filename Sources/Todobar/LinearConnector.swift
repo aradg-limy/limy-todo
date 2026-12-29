@@ -16,6 +16,8 @@ final class LinearConnector {
     var keyDraft = ""
 
     @ObservationIgnored var onChange: (() -> Void)?
+    @ObservationIgnored var onTrouble: ((String) -> Void)?
+    @ObservationIgnored private var hasWarned = false
     @ObservationIgnored private let store: TodoStore
     @ObservationIgnored private var secrets = Secrets()
     @ObservationIgnored private var loop: Task<Void, Never>?
@@ -142,12 +144,17 @@ final class LinearConnector {
         state = .working
         lastSuccess = .now
         failingSince = nil
+        hasWarned = false
         onChange?()
         try await store.recordSuccess(.linear)
     }
 
     private func failed(_ problem: String) {
         if failingSince == nil { failingSince = .now }
+        if needsAttention, !hasWarned {
+            hasWarned = true
+            onTrouble?(problem)
+        }
         Task { try? await store.recordFailure(.linear, problem) }
     }
 }

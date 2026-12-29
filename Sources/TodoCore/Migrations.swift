@@ -50,5 +50,31 @@ enum Migrations {
             )
             """,
         ],
+        [
+            """
+            alter table linear_issues
+              add column in_scope boolean not null default true,
+              add column has_cycle boolean not null default false,
+              add column assigned_to_me boolean not null default true,
+              add column assignee_name text
+            """,
+            "alter table todos drop constraint todos_source_check",
+            """
+            alter table todos add constraint todos_source_check
+              check (source in ('mine', 'slack', 'linear', 'meeting'))
+            """,
+            """
+            create table meetings (
+              todo_id uuid primary key references todos (id) on delete cascade,
+              event_key text not null unique,
+              starts_at timestamptz not null,
+              ends_at timestamptz not null,
+              join_url text,
+              answered boolean not null,
+              check (ends_at >= starts_at)
+            )
+            """,
+            "create table hidden_calendars (calendar_id text primary key)",
+        ],
     ]
 }

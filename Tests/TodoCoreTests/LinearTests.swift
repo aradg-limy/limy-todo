@@ -77,12 +77,14 @@ final class FakeLinear: Sendable {
 
     func issue(
         _ id: String, _ title: String = "Fix login", type: String = "started", assignee: String? = "me",
+        creator: String = "someone", cycle: LinearIssue.Cycle? = .init(id: "now", isActive: true),
         trashed: Bool? = nil, archivedAt: String? = nil, completedAt: String? = nil
     ) -> LinearIssue {
         LinearIssue(
             id: id, identifier: "ABC-\(id)", title: title, url: "https://linear.app/x/issue/ABC-\(id)",
             priority: 2, state: .init(id: "s-\(type)", name: type.capitalized, type: type),
-            team: .init(id: "team"), assignee: assignee.map { .init(id: $0) }, trashed: trashed,
+            team: .init(id: "team"), assignee: assignee.map { .init(id: $0, name: $0) },
+            creator: .init(id: creator), cycle: cycle, trashed: trashed,
             archivedAt: archivedAt, completedAt: completedAt)
     }
 
@@ -184,6 +186,54 @@ final class FakeLinear: Sendable {
             linear.set([issue("1")])
             try await sync.run(now: now)
             #expect(try await todos(store).map(\.status) == [.open])
+        }
+    }
+
+    @Test func asksOnlyForTheCurrentCycleOrNoCycle() async throws {
+        let linear = FakeLinear()
+        _ = try await linear.client.openIssues()
+        let query = try #require(linear.state.withLock { $0.requests.last?.query })
+        #expect(query.contains("{ assignee: { isMe: { eq: true } }, cycle: { isActive: { eq: true } } }"))
+        #expect(query.contains("{ assignee: { isMe: { eq: true } }, cycle: { null: true } }"))
+        #expect(query.contains("{ creator: { isMe: { eq: true } }, cycle: { null: true } }"))
+    }
+
+    @Test func issuesLeavingTheCycleAreHiddenAndKeepTheirMarks() async throws {
+        try await TestDatabase.with { store, _ in
+            let linear = FakeLinear()
+            let sync = LinearSync(client: linear.client, store: store)
+            linear.set([issue("1"), issue("2")])
+            try await sync.run(now: now)
+            let before = try await todos(store)
+            let planned = try #require(before.first { $0.issue?.identifier == "ABC-1" }?.id)
+            let hidden = try #require(before.first { $0.issue?.identifier == "ABC-2" }?.id)
+            try await store.setPlanned(planned, true)
+            try await store.remove(hidden, now: now)
+            let next = LinearIssue.Cycle(id: "next", isActive: false)
+            linear.set([], others: [issue("1", cycle: next), issue("2", cycle: next)])
+            try await sync.run(now: now)
+            #expect(try await todos(store).isEmpty)
+            linear.set([issue("1"), issue("2")])
+            try await sync.run(now: now)
+            let after = try await todos(store)
+            #expect(after.first { $0.id == planned }?.planned == true)
+            #expect(after.first { $0.id == hidden }?.status == .removed)
+        }
+    }
+
+    @Test func keepsUnassignedIssuesICreatedOnlyWithoutACycle() async throws {
+        try await TestDatabase.with { store, _ in
+            let linear = FakeLinear()
+            let sync = LinearSync(client: linear.client, store: store)
+            linear.set([issue("1", assignee: nil, creator: "me", cycle: nil)])
+            try await sync.run(now: now)
+            let found = try #require(try await todos(store).first?.issue)
+            #expect(found.assignedToMe == false)
+            #expect(found.assigneeName == nil)
+            #expect(found.hasCycle == false)
+            linear.set([], others: [issue("1", assignee: "someone", creator: "me")])
+            try await sync.run(now: now)
+            #expect(try await todos(store).isEmpty)
         }
     }
 

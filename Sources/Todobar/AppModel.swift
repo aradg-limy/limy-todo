@@ -35,6 +35,7 @@ final class AppModel {
     var focusRequest = 0
 
     let linear: LinearConnector
+    let calendar: CalendarConnector
     @ObservationIgnored var onShortcutChange: (() -> Void)?
     @ObservationIgnored private let store: TodoStore
     @ObservationIgnored private var loop: Task<Void, Never>?
@@ -46,7 +47,10 @@ final class AppModel {
     init(store: TodoStore) {
         self.store = store
         self.linear = LinearConnector(store: store)
+        self.calendar = CalendarConnector(store: store)
         linear.onChange = { [weak self] in self?.start() }
+        linear.onTrouble = { [weak self] in self?.calendar.notifier.trouble("Linear", $0) }
+        calendar.onChange = { [weak self] in self?.start() }
     }
 
     var open: [Todo] { filtered(.open) }
@@ -56,11 +60,18 @@ final class AppModel {
         snapshot.todos.filter { $0.status == .removed }
             .sorted { ($0.closedAt ?? .distantPast) > ($1.closedAt ?? .distantPast) }
     }
+    var meetings: [Todo] {
+        (open + done).filter { $0.source == .meeting }
+            .sorted { ($0.meeting?.startsAt ?? .now) < ($1.meeting?.startsAt ?? .now) }
+    }
+    var doneTodos: [Todo] { done.filter { $0.source != .meeting } }
+    var hasNothingLeft: Bool { !open.contains { !hasEnded($0) } }
+    func hasEnded(_ todo: Todo) -> Bool { todo.meeting.map { $0.endsAt <= now } ?? false }
     var mine: [Todo] { open.filter { $0.source == .mine } }
     var activeIssues: [Todo] { issues.filter { $0.issue?.isActive == true } }
     var backlogIssues: [Todo] { issues.filter { $0.issue?.isActive != true } }
     var badge: Int {
-        snapshot.todos.count { $0.status == .open && ($0.source != .linear || $0.planned) }
+        snapshot.todos.count { $0.status == .open && $0.source != .meeting && ($0.source != .linear || $0.planned) }
     }
     private var issues: [Todo] {
         open.filter { $0.source == .linear }.sorted { rank($0) < rank($1) }
@@ -159,6 +170,7 @@ final class AppModel {
             }
             revision += 1
             start()
+            if calendar.isConnected { try? await calendar.remind() }
         }
     }
 

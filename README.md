@@ -2,7 +2,7 @@
 
 A personal todo app for the Mac menu bar. One list for Linear issues, Slack requests, meetings and your own todos.
 
-**Status:** early. The menu bar app stores your own todos and shows your Linear issues, read-only. Calendar and Slack are not connected yet.
+**Status:** early. The menu bar app stores your own todos, shows your Linear issues (read-only) from the current cycle or without a cycle, and shows today's meetings from the Mac's calendars with reminders. Slack is not connected yet.
 
 ## App
 

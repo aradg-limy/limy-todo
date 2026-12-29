@@ -10,5 +10,6 @@
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Shows your meetings as todos and reminds you before they start.</string>
 </dict>
 </plist>

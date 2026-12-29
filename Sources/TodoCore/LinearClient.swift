@@ -9,6 +9,14 @@ public struct LinearIssue: Sendable, Equatable, Codable {
     public struct Reference: Sendable, Equatable, Codable {
         public let id: String
     }
+    public struct Person: Sendable, Equatable, Codable {
+        public let id: String
+        public let name: String?
+    }
+    public struct Cycle: Sendable, Equatable, Codable {
+        public let id: String
+        public let isActive: Bool
+    }
 
     public let id: String
     public let identifier: String
@@ -17,10 +25,20 @@ public struct LinearIssue: Sendable, Equatable, Codable {
     public let priority: Int
     public let state: State
     public let team: Reference
-    public let assignee: Reference?
+    public let assignee: Person?
+    public let creator: Reference?
+    public let cycle: Cycle?
     public let trashed: Bool?
     public let archivedAt: String?
     public let completedAt: String?
+
+    func belongs(to user: String) -> Bool {
+        assignee?.id == user || creator?.id == user
+    }
+
+    func isInScope(for user: String) -> Bool {
+        cycle == nil ? belongs(to: user) : cycle?.isActive == true && assignee?.id == user
+    }
 }
 
 public enum LinearError: Error, Equatable {
@@ -53,7 +71,7 @@ public struct LinearClient: Sendable {
     private static let fields = """
         fragment F on Issue {
           id identifier title url priority trashed archivedAt completedAt
-          assignee { id } state { id name type } team { id }
+          assignee { id name } creator { id } cycle { id isActive } state { id name type } team { id }
         }
         """
 
@@ -66,8 +84,12 @@ public struct LinearClient: Sendable {
         let query = """
             query Open($after: String) {
               issues(first: 100, after: $after, orderBy: updatedAt, filter: {
-                assignee: { isMe: { eq: true } },
-                state: { type: { nin: ["completed", "canceled", "duplicate"] } }
+                state: { type: { nin: ["completed", "canceled", "duplicate"] } },
+                or: [
+                  { assignee: { isMe: { eq: true } }, cycle: { isActive: { eq: true } } },
+                  { assignee: { isMe: { eq: true } }, cycle: { null: true } },
+                  { creator: { isMe: { eq: true } }, cycle: { null: true } }
+                ]
               }) { nodes { ...F } pageInfo { hasNextPage endCursor } }
             }
             \(Self.fields)

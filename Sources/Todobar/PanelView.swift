@@ -128,21 +128,37 @@ struct PanelView: View {
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
     }
 
+    private func removedMessage(_ source: Source) -> String {
+        switch source {
+        case .linear: "Hidden here. Linear is unchanged."
+        case .meeting: "Hidden here. Your calendar is unchanged."
+        case .mine, .slack: "Deleted"
+        }
+    }
+
     private var isHealthy: Bool {
         guard model.connection == .ready else { return false }
+        return problem == nil
+    }
+
+    private var problem: String? {
         switch model.linear.state {
-        case .needsKeychain, .badKey, .failing: return false
-        case .off, .connecting, .working: return true
+        case .needsKeychain, .badKey, .failing: return "Linear: " + model.linear.summary
+        case .off, .connecting, .working: break
+        }
+        switch model.calendar.state {
+        case .failing(let text): return text
+        case .denied where model.calendar.needsAttention: return model.calendar.summary
+        case .off, .denied, .connecting, .working: return nil
         }
     }
 
     private var sourceStatus: String {
-        switch model.linear.state {
-        case .off: "Saved on this Mac"
-        case .connecting: "Connecting to Linear"
-        case .working: model.linear.summary
-        case .needsKeychain, .badKey, .failing: model.linear.summary
-        }
+        if let problem { return problem }
+        if model.linear.state == .connecting { return "Connecting to Linear" }
+        let times = [model.linear.lastSuccess, model.calendar.lastSuccess].compactMap { $0 }
+        guard let oldest = times.min() else { return "Saved on this Mac" }
+        return "Synced " + oldest.formatted(date: .omitted, time: .shortened)
     }
 
     @ViewBuilder private var toast: some View {
@@ -168,7 +184,7 @@ struct PanelView: View {
     private func message(_ pending: PendingAction) -> String {
         switch pending.status {
         case .done: "Done"
-        case .removed: pending.source == .linear ? "Hidden here. Linear is unchanged." : "Deleted"
+        case .removed: removedMessage(pending.source)
         case .snoozed: "Snoozed"
         case .open: "Reopened"
         }

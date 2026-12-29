@@ -8,7 +8,11 @@ struct TodayView: View {
         VStack(alignment: .leading, spacing: 0) {
             if model.connection == .starting {
                 note("Opening your list...")
-            } else if model.open.isEmpty, model.search == nil, !model.isUnavailable {
+            } else if model.hasNothingLeft, model.search == nil, !model.isUnavailable {
+                if !model.meetings.isEmpty {
+                    heading("Meetings", count: model.meetings.count)
+                    ForEach(model.meetings) { TodoRow(model: model, todo: $0) }
+                }
                 VStack(spacing: 6) {
                     Image(systemName: "checkmark.circle").font(.system(size: 38, weight: .light))
                         .foregroundStyle(Theme.accent).padding(.bottom, 8)
@@ -17,9 +21,13 @@ struct TodayView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 60)
-            } else if model.open.isEmpty, model.search != nil {
+            } else if model.open.isEmpty, model.meetings.isEmpty, model.search != nil {
                 note("Nothing matches your search.")
             } else {
+                if !model.meetings.isEmpty {
+                    heading("Meetings", count: model.meetings.count)
+                    ForEach(model.meetings) { TodoRow(model: model, todo: $0) }
+                }
                 if !model.activeIssues.isEmpty {
                     heading("Linear", count: model.activeIssues.count)
                     ForEach(model.activeIssues) { TodoRow(model: model, todo: $0) }
@@ -31,7 +39,7 @@ struct TodayView: View {
                 }
             }
             fold("Snoozed", model.snoozed, isOpen: $model.showSnoozed)
-            fold("Done today", model.done, isOpen: $model.showDone)
+            fold("Done today", model.doneTodos, isOpen: $model.showDone)
         }
     }
 
@@ -76,7 +84,8 @@ struct TodoRow: View {
     let todo: Todo
 
     private var isOpen: Bool { model.selected == todo.id }
-    private var isDone: Bool { todo.status == .done }
+    private var hasEnded: Bool { model.hasEnded(todo) }
+    private var isDone: Bool { todo.status == .done || hasEnded }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -98,6 +107,7 @@ struct TodoRow: View {
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .disabled(hasEnded)
                     .accessibilityLabel("Done: \(todo.title)")
                     .accessibilityValue(isDone ? "Checked" : "Not checked")
                 }
@@ -105,7 +115,7 @@ struct TodoRow: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(todo.title)
                             .font(.system(size: 15, weight: .medium))
-                            .strikethrough(isDone)
+                            .strikethrough(todo.status == .done)
                             .foregroundStyle(isDone ? Theme.soft : Theme.ink)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
@@ -116,8 +126,9 @@ struct TodoRow: View {
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                if let meeting = todo.meeting { timing(meeting) }
             }
-            if isOpen { actions }
+            if isOpen, todo.meeting == nil || !isDone { actions }
         }
         .padding(.trailing, 6)
         .background(isOpen || model.hovered == todo.id ? Theme.hover : .clear, in: .rect(cornerRadius: 10))
@@ -131,10 +142,36 @@ struct TodoRow: View {
             return (todo.issue.map { $0.identifier + ", back " } ?? "Back ")
                 + until.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute())
         }
+        if let meeting = todo.meeting {
+            let start = meeting.startsAt.formatted(date: .omitted, time: .shortened)
+            let end = meeting.endsAt.formatted(date: .omitted, time: .shortened)
+            return "\(start) to \(end)" + (meeting.answered ? "" : ", not answered")
+        }
         if let issue = todo.issue {
-            return "\(issue.identifier), \(issue.stateName)" + (todo.planned ? ", planned for today" : "")
+            let owner = issue.assignedToMe ? "" : ", " + (issue.assigneeName.map { "assigned to " + $0 } ?? "unassigned")
+            return "\(issue.identifier), \(issue.stateName)" + owner + (todo.planned ? ", planned for today" : "")
         }
         return "Added " + todo.createdAt.formatted(.dateTime.day().month(.abbreviated))
+    }
+
+    private func timing(_ meeting: MeetingInfo) -> some View {
+        let wait = meeting.startsAt.timeIntervalSince(model.now)
+        return HStack(spacing: 6) {
+            Text(isDone ? "Ended" : wait <= 0 ? "Now" : wait < 3600
+                ? "in \(Int((wait / 60).rounded(.up))) min"
+                : meeting.startsAt.formatted(date: .omitted, time: .shortened))
+                .font(.system(size: 13)).foregroundStyle(Theme.soft)
+            if !isDone, wait <= 1800, let link = meeting.joinURL {
+                Button { Links.join(link) } label: {
+                    Text("Join").font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.panel)
+                        .padding(.horizontal, 11).frame(height: 26)
+                        .background(Theme.accent, in: .capsule)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(height: 34)
     }
 
     private func open(_ issue: IssueInfo) {
@@ -151,14 +188,14 @@ struct TodoRow: View {
                         model.plan(todo)
                     }
                 }
-                if todo.status == .open {
+                if todo.status == .open, todo.meeting == nil {
                     ChipButton(title: "Snooze") {
                         model.snoozing = model.snoozing == todo.id ? nil : todo.id
                     }
-                } else if todo.issue == nil || todo.status == .snoozed {
+                } else if todo.meeting == nil, todo.issue == nil || todo.status == .snoozed {
                     ChipButton(title: "Back to open") { model.reopen(todo) }
                 }
-                if todo.issue == nil {
+                if todo.issue == nil, todo.meeting == nil {
                     ChipButton(title: "Delete") { model.remove(todo) }
                 } else if !isDone {
                     ChipButton(title: "Not relevant") { model.remove(todo) }
@@ -186,7 +223,7 @@ struct RemovedView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(model.removed.isEmpty ? "Nothing removed."
-                : "Your own todos are kept for 30 days. Linear issues stay hidden while they are assigned to you.")
+                : "Your own todos are kept for 30 days. Hidden Linear issues stay here while they are yours.")
                 .foregroundStyle(Theme.soft).padding(10)
             ForEach(model.removed) { todo in
                 HStack {
@@ -215,7 +252,7 @@ struct SettingsView: View {
             section("Sources")
             line("Slack", "Coming later")
             LinearSettings(linear: model.linear)
-            line("Google Calendar", "Coming next")
+            CalendarSettings(calendar: model.calendar)
             section("General")
             HStack {
                 Text("Open from anywhere")
@@ -295,6 +332,55 @@ struct LinearSettings: View {
             }
             if let problem = linear.connectProblem {
                 Text(problem).font(.system(size: 13)).foregroundStyle(Theme.accent)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+    }
+}
+
+struct CalendarSettings: View {
+    @Bindable var calendar: CalendarConnector
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Calendar")
+                    Text(calendar.summary).font(.system(size: 13)).foregroundStyle(Theme.soft)
+                }
+                Spacer()
+                if calendar.state == .off {
+                    ChipButton(title: "Connect") { Task { await calendar.connect() } }
+                } else if calendar.state == .denied {
+                    ChipButton(title: "Open System Settings") { calendar.openPrivacySettings() }
+                }
+            }
+            if calendar.isConnected {
+                ForEach(calendar.calendars) { info in
+                    Toggle(isOn: Binding(
+                        get: { !calendar.hidden.contains(info.id) },
+                        set: { calendar.setCalendar(info, shown: $0) })) {
+                        Text(info.account.isEmpty ? info.title : "\(info.title) (\(info.account))")
+                            .lineLimit(1)
+                    }
+                    .toggleStyle(.checkbox)
+                }
+                HStack {
+                    Text("Remind me")
+                    Spacer()
+                    Picker("Remind me", selection: $calendar.minutesBefore) {
+                        Text("Never").tag(0)
+                        ForEach([2, 5, 10, 15], id: \.self) { Text("\($0) minutes before").tag($0) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                if !calendar.remindersAllowed {
+                    Text("Notifications are off for Todobar in System Settings.")
+                        .font(.system(size: 13)).foregroundStyle(Theme.accent)
+                }
             }
         }
         .padding(.horizontal, 10)

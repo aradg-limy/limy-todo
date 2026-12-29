@@ -1,4 +1,5 @@
 import AppKit
+import EventKit
 import SwiftUI
 import TodoCore
 
@@ -27,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: KeyPanel?
     private var hotKey: HotKey?
     private var closedAt = Date.distantPast
+    private var calendarDelay: Task<Void, Never>?
 
     init(model: AppModel) {
         self.model = model
@@ -77,6 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         drawBadge()
         model.start()
         if CommandLine.arguments.contains("--snapshot") { return }
+        model.calendar.notifier.onOpen = { [weak self] in self?.show() }
+        model.calendar.start()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(calendarChanged), name: .EKEventStoreChanged, object: nil)
         Task { await model.linear.start() }
     }
 
@@ -89,6 +95,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hide()
     }
 
+    @objc nonisolated private func calendarChanged() {
+        Task { @MainActor in
+            calendarDelay?.cancel()
+            calendarDelay = Task {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                model.calendar.refresh()
+            }
+        }
+    }
+
     private func registerShortcut() {
         model.hotKeyWorks = hotKey?.register(model.shortcut) ?? false
     }
@@ -96,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func woke() {
         model.start()
         model.linear.sync()
+        model.calendar.refresh()
     }
 
     @objc private func clicked() {
@@ -107,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         withObservationTracking {
             let count = model.badge
             let down = model.isUnavailable || model.linear.needsAttention
+                || model.calendar.needsAttention
             let label = "Todos, \(count) open" + (down ? ", needs attention" : "")
             item?.button?.image = NSImage(
                 systemSymbolName: down ? "exclamationmark.square" : "checkmark.square",

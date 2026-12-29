@@ -87,35 +87,41 @@ public final class TodoStore: Sendable {
 
     public func load(now: Date = .now, calendar: Calendar = .current) async throws -> Snapshot {
         let today = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86400)
         let logger = self.logger
         return try await bounded { client in
             var snapshot = Snapshot()
             let rows = try await client.query(
                 """
                 select t.id, t.source, t.title, t.status, t.snoozed_until, t.created_at, t.closed_at,
-                       t.planned, l.identifier, l.url, l.state_name, l.state_type, l.priority
-                from todos t left join linear_issues l on l.todo_id = t.id
-                where t.status in ('open', 'snoozed', 'removed')
-                   or (t.status = 'done' and t.closed_at >= \(today))
+                       t.planned, to_jsonb(l)::text, to_jsonb(m)::text, m.starts_at, m.ends_at
+                from todos t
+                left join linear_issues l on l.todo_id = t.id
+                left join meetings m on m.todo_id = t.id
+                where (t.status in ('open', 'snoozed', 'removed')
+                       or (t.status = 'done' and t.closed_at >= \(today)))
+                  and (l.todo_id is null or l.in_scope)
+                  and (m.todo_id is null or (m.starts_at < \(tomorrow) and m.ends_at > \(today)))
                 order by t.created_at, t.id
                 """, logger: logger)
             for try await row in rows.decode(
                 (UUID, String, String, String, Date?, Date, Date?,
-                 Bool, String?, String?, String?, String?, Int?).self) {
+                 Bool, String?, String?, Date?, Date?).self) {
                 guard let source = Source(rawValue: row.1), let status = Status(rawValue: row.3) else {
                     throw StoreError.unreadable("todo \(row.0)")
                 }
-                var issue: IssueInfo?
-                if let identifier = row.8, let url = row.9, let name = row.10, let type = row.11,
-                    let priority = row.12 {
-                    issue = IssueInfo(
-                        identifier: identifier, url: url, stateName: name, stateType: type,
-                        priority: priority)
+                let issue = try row.8.map { try IssueRow.decode($0).info }
+                var meeting: MeetingInfo?
+                if let text = row.9, let start = row.10, let end = row.11 {
+                    let found = try MeetingRow.decode(text)
+                    meeting = MeetingInfo(
+                        key: found.event_key, startsAt: start, endsAt: end, joinURL: found.join_url,
+                        answered: found.answered)
                 }
                 snapshot.todos.append(Todo(
                     id: row.0, source: source, title: row.2, status: status,
                     snoozedUntil: row.4, createdAt: row.5, closedAt: row.6,
-                    planned: row.7, issue: issue))
+                    planned: row.7, issue: issue, meeting: meeting))
             }
             let pending = try await client.query(
                 """
@@ -229,6 +235,20 @@ public final class TodoStore: Sendable {
         }
     }
 
+    func meetings(_ query: PostgresQuery) async throws -> [Meeting] {
+        let logger = self.logger
+        return try await bounded { client in
+            var found: [Meeting] = []
+            let rows = try await client.query(query, logger: logger)
+            for try await row in rows.decode((String, String, Date, Date, String?, Bool).self) {
+                found.append(Meeting(
+                    key: row.0, title: row.1, startsAt: row.2, endsAt: row.3, joinURL: row.4,
+                    answered: row.5))
+            }
+            return found
+        }
+    }
+
     func strings(_ query: PostgresQuery) async throws -> [String] {
         let logger = self.logger
         return try await bounded { client in
@@ -287,5 +307,33 @@ public final class TodoStore: Sendable {
             $0.runner.cancel()
             $0 = Pool(configuration, logger)
         }
+    }
+}
+
+private struct IssueRow: Decodable {
+    let identifier, url, state_name, state_type: String
+    let priority: Int
+    let has_cycle, assigned_to_me: Bool
+    let assignee_name: String?
+
+    static func decode(_ text: String) throws -> IssueRow {
+        try JSONDecoder().decode(IssueRow.self, from: Data(text.utf8))
+    }
+
+    var info: IssueInfo {
+        IssueInfo(
+            identifier: identifier, url: url, stateName: state_name, stateType: state_type,
+            priority: priority, hasCycle: has_cycle, assignedToMe: assigned_to_me,
+            assigneeName: assignee_name)
+    }
+}
+
+private struct MeetingRow: Decodable {
+    let event_key: String
+    let join_url: String?
+    let answered: Bool
+
+    static func decode(_ text: String) throws -> MeetingRow {
+        try JSONDecoder().decode(MeetingRow.self, from: Data(text.utf8))
     }
 }

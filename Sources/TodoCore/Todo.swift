@@ -1,7 +1,7 @@
 import Foundation
 
 public enum Source: String, Sendable, CaseIterable {
-    case mine, slack, linear
+    case mine, slack, linear, meeting
 }
 
 public enum Status: String, Sendable {
@@ -18,10 +18,12 @@ public struct Todo: Identifiable, Sendable, Equatable {
     public let closedAt: Date?
     public let planned: Bool
     public let issue: IssueInfo?
+    public let meeting: MeetingInfo?
 
     public init(
         id: UUID, source: Source, title: String, status: Status, snoozedUntil: Date?,
-        createdAt: Date, closedAt: Date?, planned: Bool, issue: IssueInfo?
+        createdAt: Date, closedAt: Date?, planned: Bool = false,
+        issue: IssueInfo? = nil, meeting: MeetingInfo? = nil
     ) {
         self.id = id
         self.source = source
@@ -32,6 +34,23 @@ public struct Todo: Identifiable, Sendable, Equatable {
         self.closedAt = closedAt
         self.planned = planned
         self.issue = issue
+        self.meeting = meeting
+    }
+}
+
+public struct MeetingInfo: Sendable, Equatable {
+    public let key: String
+    public let startsAt: Date
+    public let endsAt: Date
+    public let joinURL: String?
+    public let answered: Bool
+
+    public init(key: String, startsAt: Date, endsAt: Date, joinURL: String?, answered: Bool) {
+        self.key = key
+        self.startsAt = startsAt
+        self.endsAt = endsAt
+        self.joinURL = joinURL
+        self.answered = answered
     }
 }
 
@@ -41,13 +60,22 @@ public struct IssueInfo: Sendable, Equatable {
     public let stateName: String
     public let stateType: String
     public let priority: Int
+    public let hasCycle: Bool
+    public let assignedToMe: Bool
+    public let assigneeName: String?
 
-    public init(identifier: String, url: String, stateName: String, stateType: String, priority: Int) {
+    public init(
+        identifier: String, url: String, stateName: String, stateType: String, priority: Int,
+        hasCycle: Bool = false, assignedToMe: Bool = true, assigneeName: String? = nil
+    ) {
         self.identifier = identifier
         self.url = url
         self.stateName = stateName
         self.stateType = stateType
         self.priority = priority
+        self.hasCycle = hasCycle
+        self.assignedToMe = assignedToMe
+        self.assigneeName = assigneeName
     }
 
     public var isActive: Bool { stateType == "started" || stateType == "unstarted" }
