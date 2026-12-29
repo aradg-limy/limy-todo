@@ -1,0 +1,36 @@
+_metadata:
+  major_version: 1
+display_information:
+  name: Personal Todo
+  description: Turns Slack requests into todos on one person's Mac
+oauth_config:
+  scopes:
+    user:
+      - im:history
+      - mpim:history
+      - groups:history
+      - channels:history
+      - im:read
+      - mpim:read
+      - groups:read
+      - channels:read
+      - reactions:read
+      - users:read
+      - search:read
+      - todos:read
+      - todos:write
+    user_optional:
+      - todos:read
+      - todos:write
+settings:
+  event_subscriptions:
+    user_events:
+      - message.im
+      - message.mpim
+      - message.groups
+      - message.channels
+      - reaction_added
+      - reaction_removed
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

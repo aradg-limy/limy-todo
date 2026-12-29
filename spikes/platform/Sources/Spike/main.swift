@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         checks.record("launch", "pid \(ProcessInfo.processInfo.processIdentifier)")
         checks.prepareNotifications()
+        Task { await checks.remembered() }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(
             systemSymbolName: "checkmark.square", accessibilityDescription: "Platform test")

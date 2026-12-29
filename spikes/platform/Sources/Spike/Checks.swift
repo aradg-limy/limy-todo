@@ -61,6 +61,26 @@ final class Checks: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    func remembered() async {
+        let status = await UNUserNotificationCenter.current().notificationSettings()
+        record("remembered", "notifications \(status.authorizationStatus.rawValue), alerts \(status.alertSetting.rawValue)")
+        let access = EKEventStore.authorizationStatus(for: .event)
+        record("remembered", "calendar \(access.rawValue), calendars \(events.calendars(for: .event).count)")
+        let started = Date.now
+        let code = await Task.detached {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "local.limytodo.spike",
+                kSecAttrAccount as String: "sample",
+                kSecReturnData as String: true,
+            ]
+            var found: CFTypeRef?
+            return SecItemCopyMatching(query as CFDictionary, &found)
+        }.value
+        let seconds = Date.now.timeIntervalSince(started).formatted(.number.precision(.fractionLength(1)))
+        record("remembered", "keychain \(code) after \(seconds)s")
+    }
+
     func calendar() async {
         let before = EKEventStore.authorizationStatus(for: .event).rawValue
         do {
