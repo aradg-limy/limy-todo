@@ -29,6 +29,7 @@ final class LiveSlack: Sendable {
     let marks = Mutex<[String: String]>([:])
     let directs = Mutex<[String]>([])
     let limits = Mutex<Set<String>>([])
+    let own = Mutex<String?>(nil)
 
     var transport: LinearClient.Transport {
         { [self] request in
@@ -66,9 +67,12 @@ final class LiveSlack: Sendable {
                     "messages": [
                         "matches": form.contains("is%3Adm") ? directs.withLock { $0 }.map {
                             ["type": "im", "ts": $0, "text": "Send it", "user": "U2", "channel": ["id": "D1"]]
-                        } : []
+                        } : form.contains("from%3Ame") ? own.withLock { $0 }.map {
+                            [["type": "message", "ts": $0, "text": "Mine", "user": "U1", "channel": ["id": "C1"]]]
+                        } ?? [] : []
                     ]
                 ]
+            case "conversations.replies": ["messages": []]
             case "conversations.history": ["messages": directs.withLock { $0 }.map(message)]
             default: ["ok": false, "error": "unknown_method"]
             }
@@ -99,6 +103,15 @@ final class LiveSlack: Sendable {
         if person == "U1" { marks.withLock { $0[ts] = kind == "reaction_added" ? emoji : nil } }
         sockets.withLock { $0.last }?.push(
             #"{"type":"events_api","envelope_id":"e","payload":{"event":{"type":"\#(kind)","user":"\#(person)","reaction":"\#(emoji)","event_ts":"\#(at)","item":{"type":"message","channel":"C1","ts":"\#(ts)"}}}}"#)
+    }
+}
+
+struct CountingDetector: RequestDetector {
+    let onCall: @Sendable () -> Void
+
+    func requests(in question: AskQuestion) async throws -> [AskAnswer] {
+        onCall()
+        throw DetectorError.loggedOut
     }
 }
 
@@ -157,7 +170,7 @@ extension AppModelTests {
     @Test func theReviewLeadsToTodosAndThenToAutomaticOnes() async throws {
         let slack = LiveSlack()
         slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
-        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector()) { model, store in
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector()) { model, _ in
             model.slack.begin(Self.tokens)
             #expect(await eventually { model.slack.isLive && model.slack.state == .working })
             #expect(slack.count("search.messages") == 0)
@@ -239,6 +252,73 @@ extension AppModelTests {
             #expect(model.slack.finder.found.waiting == 1)
             #expect(model.slack.state == .working)
             await model.slack.stop()
+        }
+    }
+
+    @Test func aGapIsFoundAfterReconnecting() async throws {
+        let slack = LiveSlack()
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector()) { model, _ in
+            try await model.store.setWatching(true, now: .now.addingTimeInterval(-7200))
+            slack.directs.withLock { $0 = [3600, 9000].map { String(format: "%.6f", Date.now.timeIntervalSince1970 - $0) } }
+            model.slack.begin(Self.tokens)
+            let finder = model.slack.finder
+            #expect(await eventually { finder.found.waiting == 1 && finder.isOn })
+            #expect(await eventually { !finder.isBusy && slack.count("search.messages") >= 3 })
+            slack.directs.withLock { $0.append(String(format: "%.6f", Date.now.timeIntervalSince1970 - 1)) }
+            slack.sockets.withLock { $0.last }?.push(#"{"type":"disconnect","reason":"refresh_requested"}"#)
+            #expect(await eventually { finder.found.waiting == 2 })
+            await model.slack.disconnect()
+            let count = slack.count("search.messages")
+            await finder.startTrial()
+            try await Task.sleep(for: .seconds(1))
+            #expect(slack.count("search.messages") == count)
+        }
+    }
+
+    @Test func aLimitedThreadPassResumes() async throws {
+        let slack = LiveSlack()
+        slack.own.withLock { $0 = String(format: "%.6f", Date.now.timeIntervalSince1970 - 60) }
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector()) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive })
+            let finder = model.slack.finder
+            slack.limits.withLock { $0 = ["conversations.replies"] }
+            await finder.setOn(true)
+            #expect(await eventually { finder.isHeldBySlack })
+            let calls = slack.count("conversations.replies")
+            try await Task.sleep(for: .seconds(1))
+            #expect(finder.isHeldBySlack && slack.count("conversations.replies") == calls)
+            #expect(await eventually { !finder.isHeldBySlack && slack.count("conversations.replies") == calls + 1 })
+            #expect(slack.count("search.messages") == 3)
+            await model.slack.stop()
+        }
+    }
+
+    @Test func aLoggedOutClaudeIsNotStartedOverAndOver() async throws {
+        let slack = LiveSlack()
+        slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
+        let calls = Mutex(0)
+        let detector = CountingDetector { calls.withLock { $0 += 1 } }
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, detector) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive })
+            await model.slack.finder.startTrial()
+            #expect(await eventually { calls.withLock { $0 } > 0 })
+            try await Task.sleep(for: .seconds(2))
+            #expect(calls.withLock { $0 } == 1)
+            await model.slack.stop()
+        }
+    }
+
+    @Test func theSwitchIsKnownWithoutSlack() async throws {
+        let slack = LiveSlack()
+        slack.isOffline.withLock { $0 = true }
+        try await with(slack.transport, slack.open) { model, _ in
+            try await model.store.setWatching(true)
+            model.start()
+            #expect(await eventually { model.slack.finder.isLoaded })
+            await model.slack.finder.reload()
+            #expect(model.slack.finder.isOn)
         }
     }
 

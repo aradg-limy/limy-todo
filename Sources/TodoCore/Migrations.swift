@@ -222,6 +222,8 @@ enum Migrations {
               confidence text,
               has_replied boolean not null default false,
               asked_at double precision not null,
+              asked_in text[] not null,
+              last_error text,
               primary key (channel, ts)
             )
             """,
@@ -261,6 +263,7 @@ enum Migrations {
               add column is_ask boolean not null default false,
               add column kind text,
               add column asked_at double precision,
+              add column asked_in text[],
               add column conversation text,
               add column due_on date,
               add column has_replied boolean not null default false

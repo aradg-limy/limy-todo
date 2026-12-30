@@ -39,7 +39,7 @@ final class AppModel {
     let linear: LinearConnector
     let calendar: CalendarConnector
     @ObservationIgnored var onShortcutChange: (() -> Void)?
-    @ObservationIgnored private let store: TodoStore
+    @ObservationIgnored let store: TodoStore
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var migrated = false
     @ObservationIgnored private var revision = 0
@@ -160,6 +160,7 @@ final class AppModel {
             now = .now
             if snapshot.pending == nil || undoSeconds == 0 { try await store.settle() }
             let loaded = try await store.load()
+            await slack.finder.loadIfNeeded()
             guard started == revision else { return }
             apply(loaded)
         } catch is CancellationError {

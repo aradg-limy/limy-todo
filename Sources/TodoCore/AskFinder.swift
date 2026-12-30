@@ -60,9 +60,10 @@ public struct AskFinder: Sendable {
     }
 
     public func readThreads(
-        from start: Double, notBefore floor: Double, pass: Double, isTrial: Bool, now: Date = .now
-    ) async throws {
-        var failures = 0
+        from start: Double, notBefore floor: Double, pass: Double, isTrial: Bool,
+        skipsBroken: Bool = false, now: Date = .now
+    ) async throws -> Bool {
+        var (isComplete, inARow) = (true, 0)
         for thread in try await store.unreadThreads(before: pass) {
             try Task.checkCancellation()
             let since = thread.read_to.map { max(floor, $0 - 60) } ?? start
@@ -73,13 +74,18 @@ public struct AskFinder: Sendable {
                 try await note(posts.filter { $0.user == me })
                 try await queue(posts, isMine: true, isTrial: isTrial, now: now)
                 try await store.markThread(thread, triedAt: pass, readTo: pass)
-                failures = 0
+                inARow = 0
             } catch let error as SlackError where error.isAboutOneRequest {
-                failures += error.isTemporary || error == .unexpectedAnswer ? 1 : 0
-                if failures == 3 { throw error }
-                try await store.markThread(thread, triedAt: pass, readTo: since)
+                guard !skipsBroken, error.isTemporary || error == .unexpectedAnswer else {
+                    try await store.markThread(thread, triedAt: pass, readTo: since)
+                    continue
+                }
+                isComplete = false
+                inARow += 1
+                if inARow == 3 { return false }
             }
         }
+        return isComplete
     }
 
     private func queue(_ posts: [SlackPost], isMine: Bool, isTrial: Bool, now: Date) async throws {
@@ -116,7 +122,7 @@ public struct AskFinder: Sendable {
                 try await store.postpone(keys, until: now.addingTimeInterval(300))
                 throw error
             }
-            try await store.retry(keys, at: now.addingTimeInterval(300), allowed: 5)
+            try await store.retry(keys, after: "slack", at: now.addingTimeInterval(300), allowed: 5)
             return .dropped
         }
     }
@@ -136,9 +142,18 @@ public struct AskFinder: Sendable {
         let first = burst[0]
         let wanted = Set(burst.map(\.ts))
         let new = messages.filter { wanted.contains($0.ts) && $0.isFromAPerson && $0.user != me }
-        let gone = wanted.subtracting(new.map(\.ts))
+        var links: [String: String] = [:]
+        for message in new {
+            do {
+                links[message.ts] = try await client.permalink(
+                    SlackMessageKey(channel: first.channel, ts: message.ts))
+            } catch SlackError.failed(let problem) where Self.goneErrors.contains(problem) {
+                continue
+            }
+        }
+        let gone = wanted.subtracting(links.keys)
         try await store.drop(gone.map { SlackMessageKey(channel: first.channel, ts: $0) })
-        guard !new.isEmpty else { return .dropped }
+        guard !links.isEmpty else { return .dropped }
 
         let people = SlackPeople(client: client, store: store)
         var names: [String: String] = [:]
@@ -150,10 +165,11 @@ public struct AskFinder: Sendable {
         let place = try await people.place(first.channel)
         var details: [String: AskDetails] = [:]
         for message in new {
+            guard let link = links[message.ts] else { continue }
             details[message.ts] = AskDetails(
                 author: message.user.flatMap { names[$0] }, place: place,
                 snippet: SlackText.title(of: message, names: names),
-                permalink: try await client.permalink(SlackMessageKey(channel: first.channel, ts: message.ts)),
+                permalink: link,
                 hasReplied: messages.contains {
                     $0.user == me && $0.time > message.time
                         && (!first.conversation.isEmpty || $0.isRoot || $0.thread_ts == message.ts)
@@ -172,7 +188,7 @@ public struct AskFinder: Sendable {
                     time: Self.stamp(Date(timeIntervalSince1970: message.time)),
                     text: Redactor.clean(message.words(names)))
             })
-        let keys = new.map { SlackMessageKey(channel: first.channel, ts: $0.ts) }
+        let keys = details.keys.map { SlackMessageKey(channel: first.channel, ts: $0) }
         let answers = try await ask(question, keys, details, now, attempts)
 
         let ids = Dictionary(uniqueKeysWithValues: messages.enumerated().map { ("m\($0 + 1)", $1.ts) })
@@ -181,7 +197,7 @@ public struct AskFinder: Sendable {
             guard let ts = ids[answer.message_id], details[ts] != nil, found[ts] == nil else { continue }
             found[ts] = answer
         }
-        try await store.settle(first.channel, new.compactMap { message in
+        let verdicts: [Verdict] = new.compactMap { message in
             guard let seen = details[message.ts] else { return nil }
             var verdict = Verdict(ts: message.ts, details: seen)
             if let answer = found[message.ts], let title = Self.title(answer.title) {
@@ -191,7 +207,14 @@ public struct AskFinder: Sendable {
                 verdict.followUp = known.indices.first { "T\($0 + 1)" == answer.follow_up_of }.map { known[$0] }
             }
             return verdict
-        }, now: now)
+        }
+        do {
+            try await store.settle(first.channel, verdicts, now: now)
+        } catch {
+            try await store.retry(
+                keys, after: "saving", at: now.addingTimeInterval(300), allowed: 5, details: details)
+            throw error
+        }
         return .answered
     }
 
@@ -207,10 +230,12 @@ public struct AskFinder: Sendable {
             case .notInstalled, .loggedOut, .usageLimit, .dailyLimit:
                 try await store.uncountCall()
             case .unreadable:
-                try await store.retry(keys, at: now.addingTimeInterval(60), allowed: 3, details: details)
+                try await store.retry(
+                    keys, after: "unreadable", at: now.addingTimeInterval(60), allowed: 3, details: details)
             case .unreachable, .broken:
                 let wait = min(60 * pow(2, Double(attempts)), 3600)
-                try await store.retry(keys, at: now.addingTimeInterval(wait), allowed: 30, details: details)
+                try await store.retry(
+                    keys, after: "unreachable", at: now.addingTimeInterval(wait), allowed: 30, details: details)
             }
             throw error
         }
@@ -226,8 +251,12 @@ public struct AskFinder: Sendable {
             let range = try await client.history(first.channel, from: first.ts, to: last.time + 86400)
             for message in recent + range { all[message.ts] = message }
             for message in range where wanted.contains(message.ts) && message.reply_count ?? 0 > 0 {
-                for reply in try await client.replies(first.channel, message.ts, since: message.time) {
-                    all[reply.ts] = all[reply.ts] ?? reply
+                do {
+                    for reply in try await client.replies(first.channel, message.ts, since: message.time) {
+                        all[reply.ts] = all[reply.ts] ?? reply
+                    }
+                } catch SlackError.failed(let problem) where Self.goneErrors.contains(problem) {
+                    continue
                 }
             }
         } else {

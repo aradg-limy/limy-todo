@@ -71,7 +71,7 @@ final class FakeDetector: RequestDetector {
     ) async throws {
         let start = now.timeIntervalSince1970 + seconds
         try await finder.search(from: start, isTrial: isTrial, now: after(time))
-        try await finder.readThreads(
+        _ = try await finder.readThreads(
             from: start, notBefore: now.timeIntervalSince1970 + (floor ?? seconds),
             pass: after(time).timeIntervalSince1970, isTrial: isTrial, now: after(time))
     }
@@ -122,6 +122,29 @@ final class FakeDetector: RequestDetector {
             for secret in ["hunter2", "abc123", "abcdef", "letmein", "c2lnbmF0dXJl"] {
                 #expect(!Redactor.clean(text).contains(secret), "\(text)")
             }
+        }
+        let more = [
+            "password: Hunter2;x,y", "password hunter2", "password - hunter2", "password for prod: hunter2",
+            "aws:AKIA" + "ABCDEFGHIJKLMNOP", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc", "DB_PASS=hunter2",
+        ]
+        for text in more {
+            let clean = Redactor.clean(text)
+            #expect(clean.contains("[hidden]") && !clean.lowercased().contains("hunter2"), "\(text)")
+            #expect(!clean.contains(";x,y") && !clean.contains("ABCDEFGH") && !clean.contains("abc"), "\(text)")
+        }
+        let long = [
+            String(repeating: "secret", count: 250), String(repeating: "a", count: 1500),
+            String(repeating: "password ", count: 160), String(repeating: "a1b2", count: 375),
+            String(repeating: "token_", count: 250), String(repeating: "://", count: 500),
+        ]
+        let start = ContinuousClock.now
+        for text in long { _ = Redactor.clean(text) }
+        #expect(start.duration(to: .now) < .seconds(3))
+        for text in [
+            "please write the basic requirements document", "access token: @Noam can you rotate it?",
+            "הקוד: https://github.com/a/b/pull/12", "the secretary is on-call", "password page 2 is broken",
+        ] {
+            #expect(Redactor.clean(text) == text)
         }
         for text in ["the token is expired", "Token: please rotate it", "see ASIA_PACIFIC_REPORT", "the password is wrong",
             "password reset is done", "shipping: tomorrow at 5", "can you reset my password?", "see https://a.co/b", "מה הקוד?"] {
@@ -176,6 +199,7 @@ final class FakeDetector: RequestDetector {
             #expect(try await finder.receive(say(slack, "please help <@U1>", at: 0, in: "C1"), now: now))
             _ = try await finish(finder, at: 100)
             #expect(detector.texts == ["please help @Noam"])
+            #expect(try await store.isMyThread("C1", ts(0)))
             #expect(slack.calls("conversations.history").isEmpty)
             #expect(try await store.strings("select count(*)::text from slack_checks") == ["1"])
         }
@@ -200,6 +224,7 @@ final class FakeDetector: RequestDetector {
             say(slack, "just news", at: -100_000)
             say(slack, "please, from a robot", at: -3000, in: "D2", by: "UB")
             say(slack, "please, too old", at: -5 * 86400)
+            try await store.setWatching(false, now: now)
             try await store.startTrial(now: now)
             #expect(try await store.watch().isLoadingTrial)
             #expect(try await store.watch().trial_from == now.timeIntervalSince1970 - 3 * 86400)
@@ -217,6 +242,7 @@ final class FakeDetector: RequestDetector {
             found = try await store.foundRequests()
             #expect(found.trialYes == 1 && found.trialNo == 1 && found.trialMissed == 1)
             #expect(found.items.map(\.state) == [.no])
+            try await store.setWatching(true, now: now)
             try await catchUp(finder, from: -3 * 86400, at: 5)
             #expect(try await finish(finder, at: 1000).isEmpty)
             #expect(try await open(store).count == 2)
@@ -288,6 +314,7 @@ final class FakeDetector: RequestDetector {
         }
         #expect(AskFinder.due("2026-13-45", now: now) == nil)
         #expect(AskFinder.due("tomorrow", now: now) == nil)
+        #expect(AskFinder.due("２０２６-１２-３１", now: now) == nil)
         #expect(AskFinder.due("2099-01-01", now: now) == nil)
         #expect(AskFinder.due("2026-12-31", now: now) == "2026-12-31")
         #expect(AskFinder.title("a\0b") == "ab")
@@ -495,24 +522,43 @@ final class FakeDetector: RequestDetector {
                 say(slack, "please \(index)", at: -100, in: channel, thread: -2000)
             }
             slack.state.withLock { $0.brokenChannels = ["C7"] }
-            try await catchUp(finder, from: -500)
+            let (start, pass) = (now.timeIntervalSince1970 - 500, now.timeIntervalSince1970)
+            func read(at later: Double = 0, skipsBroken: Bool = false) async throws -> Bool {
+                try await finder.readThreads(
+                    from: start + later, notBefore: start, pass: pass + later, isTrial: false,
+                    skipsBroken: skipsBroken, now: now)
+            }
+            try await finder.search(from: start, isTrial: false, now: now)
+            #expect(try await read() == false)
             #expect(try await store.foundRequests().waiting == 59)
+            #expect(try await store.unreadThreads(before: pass).count == 1)
+            #expect(try await read(skipsBroken: true))
             slack.state.withLock { $0.brokenChannels = [] }
-            try await catchUp(finder, from: 0, floor: -500, at: 4000)
+            #expect(try await read(at: 4000))
             #expect(try await store.foundRequests().waiting == 60)
         }
     }
 
-    @Test func aRateLimitedCatchUpContinuesWhereItStopped() async throws {
+    @Test func anOutagePausesTheThreadsAndKeepsThem() async throws {
         try await with { store, slack, finder in
-            for index in 0..<5 { say(slack, "mine", at: -100, in: "C\(index)", by: "U1") }
+            for index in 0..<8 { say(slack, "mine", at: -100, in: "C\(index)", by: "U1") }
             try await finder.search(from: now.timeIntervalSince1970 - 500, isTrial: false, now: now)
-            slack.state.withLock { $0.brokenChannels = ["C0", "C1", "C2", "C3", "C4"] }
-            await #expect(throws: SlackError.failed("internal_error")) {
-                try await finder.readThreads(
-                    from: 0, notBefore: 0, pass: now.timeIntervalSince1970, isTrial: false, now: now)
-            }
-            #expect(try await store.unreadThreads(before: now.timeIntervalSince1970).count == 3)
+            slack.state.withLock { $0.brokenChannels = Set((0..<8).map { "C\($0)" }) }
+            let pass = now.timeIntervalSince1970
+            let isComplete = try await finder.readThreads(
+                from: 0, notBefore: 0, pass: pass, isTrial: false, now: now)
+            #expect(!isComplete)
+            #expect(slack.calls("conversations.replies").count == 3)
+            #expect(try await store.unreadThreads(before: pass).count == 8)
+        }
+    }
+
+    @Test func threadsIStartedCount() {
+        for subtype in [nil, "thread_broadcast"] {
+            let post = SlackPost(
+                channel: "C1", ts: "2.0", channelType: "channel", thread: "1.0", parentUser: "U1", user: "U2",
+                text: "reply", subtype: subtype)
+            #expect(SlackGate.kind(of: post, for: "U1", isMyThread: false) == .thread)
         }
     }
 
@@ -618,9 +664,9 @@ final class FakeDetector: RequestDetector {
             try await store.run(
                 """
                 insert into slack_checks (channel, ts, conversation, kind, state, is_trial, found_at, asked_at,
-                  snippet, title)
+                  asked_in, snippet, title)
                 select 'D1', n::text, '', 'dm', case when n = 1 then 'ask' else 'skip' end, true, now(), n,
-                  'text', 'text'
+                  '{}', 'text', 'text'
                 from generate_series(1, 400) n
                 """)
             let items = try await store.foundRequests().items
@@ -642,6 +688,274 @@ final class FakeDetector: RequestDetector {
                 #expect(isDue == isReady)
             }
         }
+    }
+
+    @Test func whatIsSentIsRedacted() async throws {
+        let detector = FakeDetector()
+        try await with(detector) { store, slack, finder in
+            _ = try await finder.receive(say(slack, "please log in, password: hunter2", at: 0), now: now)
+            _ = try await finish(finder, at: 91)
+            #expect(detector.texts == ["please log in, password: [hidden]"])
+        }
+    }
+
+    @Test func aReplyInsideADirectThreadIsChecked() async throws {
+        try await with { store, slack, finder in
+            say(slack, "root", at: -500)
+            _ = try await finder.receive(say(slack, "please reply", at: 0, thread: -500), now: now)
+            #expect(try await finish(finder, at: 91).count == 1)
+        }
+    }
+
+    @Test func aDeletedMessageDoesNotTakeTheOthersWithIt() async throws {
+        try await with { store, slack, finder in
+            for index in 0..<3 {
+                _ = try await finder.receive(say(slack, "please \(index)", at: Double(index)), now: now)
+            }
+            slack.state.withLock { $0.unlinkable = [ts(1)] }
+            #expect(try await finish(finder, at: 91).map(\.title) == ["Do: please 0", "Do: please 2"])
+        }
+    }
+
+    @Test func aLiveFollowUpPromotesAnUnreviewedRequest() async throws {
+        let detector = FakeDetector { question in
+            guard let new = question.messages.last(where: \.is_new) else { return [] }
+            return [AskAnswer(message: new.id, title: "Deck", followUp: question.open_todos.first?.id)]
+        }
+        try await with(detector) { store, slack, finder in
+            say(slack, "send the deck", at: -90000)
+            say(slack, "any news?", at: -50000)
+            try await catchUp(finder, from: -3 * 86400, isTrial: true)
+            #expect(try await finish(finder, at: 0).isEmpty)
+            #expect(try await store.foundRequests().items.map(\.state) == [.ask, .followup])
+            _ = try await finder.receive(say(slack, "need it in an hour", at: 10), now: after(10))
+            #expect(try await finish(finder, at: 200).map(\.title) == ["Deck"])
+            #expect(try await store.foundRequests().items.contains { $0.state == .ask } == false)
+        }
+    }
+
+    @Test func turningItOnLateStartsFromNow() async throws {
+        for (hours, isBridged) in [(2.0, true), (240, false)] {
+            try await TestDatabase.with { store, _ in
+                try await store.startTrial(now: now)
+                try await store.finishLoadingTrial(startedAt: now)
+                try await store.setWatching(true, now: after(hours * 3600))
+                let watch = try await store.watch()
+                let time = isBridged ? now : after(hours * 3600)
+                #expect(watch.caught_up_to == time.timeIntervalSince1970)
+                #expect(watch.watching_since == time.timeIntervalSince1970 - (isBridged ? 900 : 0))
+                try await store.startTrial(now: after(hours * 3600))
+                #expect(try await !store.watch().isLoadingTrial)
+            }
+        }
+    }
+
+    @Test func waitingMessagesSurviveTheSwitch() async throws {
+        try await with { store, slack, finder in
+            _ = try await finder.receive(say(slack, "please wait", at: 0), now: now)
+            try await store.setWatching(false, now: after(10))
+            #expect(try await store.foundRequests().waiting == 0)
+            try await store.setWatching(true, now: after(20))
+            #expect(try await finish(finder, at: 100).count == 1)
+            _ = try await finder.receive(say(slack, "please forget", at: 200), now: after(200))
+            try await store.setWatching(false, now: after(210))
+            try await store.settle(now: after(8 * 86400))
+            try await store.setWatching(true, now: after(8 * 86400))
+            #expect(try await finish(finder, at: 9 * 86400).isEmpty)
+        }
+    }
+
+    @Test func messagesSentWhileItWasOffStayUnread() async throws {
+        try await with { store, slack, finder in
+            _ = try await finder.receive(say(slack, "mine", at: 0, in: "C1", by: "U1"), now: now)
+            try await catchUp(finder, from: -10, at: 20)
+            try await store.setWatching(false, now: after(100))
+            #expect(try await finder.receive(
+                say(slack, "please, off", at: 1000, in: "C1", thread: 0), now: after(1000)))
+            #expect(try await store.strings("select ts from slack_checks").isEmpty)
+            say(slack, "please, off too", at: 1100)
+            try await store.setWatching(true, now: after(4000))
+            say(slack, "please, on", at: 5000, in: "C1", thread: 0)
+            try await catchUp(finder, from: 4000, floor: 4000, at: 6000)
+            #expect(try await finish(finder, at: 7000).map(\.title) == ["Do: please, on"])
+        }
+    }
+
+    @Test func anOlderMessageDoesNotOverwriteANewerQuestion() async throws {
+        try await with { store, slack, finder in
+            _ = try await finder.receive(say(slack, "please send the deck", at: 0), now: now)
+            _ = try await finish(finder, at: 91)
+            let known = try await store.openAsks("D1").first
+            say(slack, "earlier", at: -5000)
+            say(slack, "later", at: 500)
+            try await catchUp(finder, from: -6000, at: 600)
+            func settle(_ seconds: Double, _ due: String, _ hasReplied: Bool) async throws -> MessageInfo? {
+                try await store.settle("D1", [
+                    Verdict(
+                        ts: ts(seconds), details: AskDetails(
+                            author: nil, place: nil, snippet: "x", permalink: "", hasReplied: hasReplied),
+                        title: "Deck", due: due, followUp: known)
+                ], now: after(700))
+                return try await store.load(now: now).todos.first?.message
+            }
+            let newer = try await settle(500, "2026-12-31", false)
+            #expect(newer?.due == SlackText.day("2026-12-31") && newer?.hasReplied == false)
+            let older = try await settle(-5000, "2026-12-30", true)
+            #expect(older?.due == SlackText.day("2026-12-31") && older?.hasReplied == false)
+        }
+    }
+
+    @Test func answeringUnderTheReminderCounts() async throws {
+        let detector = FakeDetector { question in
+            guard let new = question.messages.last(where: \.is_new) else { return [] }
+            return [AskAnswer(message: new.id, title: "Deck", followUp: question.open_todos.first?.id)]
+        }
+        try await with(detector) { store, slack, finder in
+            _ = try await finder.receive(say(slack, "deck <@U1>", at: 0, in: "C1"), now: now)
+            _ = try await finish(finder, at: 91)
+            _ = try await finder.receive(say(slack, "news <@U1>", at: 500, in: "C1"), now: after(500))
+            _ = try await finish(finder, at: 600)
+            #expect(try await store.load(now: now).todos.first?.message?.hasReplied == false)
+            _ = try await finder.receive(
+                say(slack, "sent", at: 700, in: "C1", by: "U1", thread: 500), now: after(700))
+            #expect(try await store.load(now: now).todos.first?.message?.hasReplied == true)
+        }
+    }
+
+    @Test func anEarlierMessageOfMineIsNoReply() async throws {
+        try await with { store, slack, finder in
+            let mine = say(slack, "hi", at: -30, by: "U1")
+            _ = try await finder.receive(say(slack, "please", at: 0), now: now)
+            _ = try await finder.receive(mine, now: after(5))
+            #expect(try await finish(finder, at: 91).map(\.isUrgent) == [true])
+        }
+    }
+
+    @Test func answeredMessagesAreNotCheckedAgain() async throws {
+        let detector = FakeDetector()
+        try await with(detector) { store, slack, finder in
+            say(slack, "please one", at: -100)
+            say(slack, "news", at: -90000)
+            try await catchUp(finder, from: -3 * 86400, isTrial: true)
+            _ = try await finish(finder, at: 0)
+            try await store.answer(try #require(try await store.foundRequests().items.first), isRequest: false)
+            let count = detector.asked.count
+            try await catchUp(finder, from: -3 * 86400, at: 100)
+            _ = try await finish(finder, at: 1000)
+            #expect(try await store.foundRequests().items.map(\.state) == [.no, .skip])
+            #expect(detector.asked.count == count)
+        }
+    }
+
+    @Test func ignoringAThreadKeepsTheChannel() async throws {
+        let detector = FakeDetector()
+        try await with(detector) { store, slack, finder in
+            _ = try await finder.receive(say(slack, "please <@U1>", at: 0, in: "C1"), now: now)
+            let id = try #require(try await finish(finder, at: 91).first?.todo)
+            try await store.mute(id)
+            _ = try await finder.receive(say(slack, "please more", at: 100, in: "C1", thread: 0), now: after(100))
+            _ = try await finder.receive(say(slack, "please new <@U1>", at: 200, in: "C1"), now: after(200))
+            #expect(try await finish(finder, at: 500).count == 1)
+            #expect(detector.asked.last?.open_todos.isEmpty == true)
+        }
+    }
+
+    @Test func aLongOutageKeepsMessagesWaiting() async throws {
+        let detector = FakeDetector { _ in throw DetectorError.unreachable }
+        try await with(detector) { store, slack, finder in
+            _ = try await finder.receive(say(slack, "please a", at: 0), now: now)
+            for round in 1...10 { _ = try? await finder.checkNext(now: after(Double(round) * 4000)) }
+            #expect(detector.asked.count == 10)
+            slack.state.withLock { $0.badGateway = ["conversations.history"] }
+            for round in 11...20 { _ = try? await finder.checkNext(now: after(Double(round) * 4000)) }
+            #expect(detector.asked.count == 10)
+            slack.state.withLock { $0.badGateway = [] }
+            detector.answer.withLock { $0 = { _ in throw DetectorError.unreadable } }
+            _ = try? await finder.checkNext(now: after(100_000))
+            #expect(try await store.foundRequests().waiting == 1)
+        }
+    }
+
+    @Test func unansweredRequestsSurviveTheCleanup() async throws {
+        try await with { store, slack, finder in
+            say(slack, "please old", at: -100)
+            try await catchUp(finder, from: -3 * 86400, isTrial: true)
+            _ = try await finish(finder, at: 0)
+            for days in [8.0, 31] {
+                try await store.settle(now: after(days * 86400))
+                #expect(try await store.foundRequests().items.map(\.title) == ["Do: please old"])
+            }
+        }
+    }
+
+    @Test func quietThreadsAreStillRead() async throws {
+        try await with { store, slack, finder in
+            _ = try await finder.receive(say(slack, "hey <@U1>", at: 0, in: "C1"), now: now)
+            _ = try await finish(finder, at: 91)
+            try await catchUp(finder, from: -10, at: 100)
+            say(slack, "please, at last", at: 9 * 86400, in: "C1", thread: 0)
+            try await catchUp(finder, from: 9 * 86400 - 10, floor: -86400, at: 9 * 86400 + 10)
+            #expect(try await finish(finder, at: 9 * 86400 + 200).count == 1)
+        }
+    }
+
+    @Test func tryingAgainForgetsTheText() async throws {
+        let detector = FakeDetector { _ in throw DetectorError.unreadable }
+        try await with(detector) { store, slack, finder in
+            _ = try await finder.receive(say(slack, "please try", at: 0), now: now)
+            for minute in 2...6 { _ = try? await finder.checkNext(now: after(Double(minute) * 100)) }
+            #expect(try await store.foundRequests().items.first?.snippet == "please try")
+            try await store.checkFailedAgain()
+            #expect(try await store.strings("select snippet from slack_checks where snippet is not null").isEmpty)
+        }
+    }
+
+    @Test func disconnectingDeletesEverything() async throws {
+        try await with { store, slack, finder in
+            _ = try await finder.receive(say(slack, "please <@U1>", at: 0, in: "C1"), now: now)
+            _ = try await finder.receive(say(slack, "news", at: 0), now: now)
+            let id = try #require(try await finish(finder, at: 91).first?.todo)
+            try await store.mute(id)
+            _ = try await finder.receive(say(slack, "please wait", at: 100), now: after(100))
+            try await store.forgetSlack()
+            #expect(try await store.foundRequests() == FoundRequests())
+            #expect(try await !store.isMyThread("C1", ts(0)))
+        }
+    }
+
+    @Test func searchAndThreadsReadEveryPage() async throws {
+        let pages = Mutex(0)
+        let client = SlackClient(tokens: SlackTokens(user: "sample", app: "sample")) { request in
+            let page = pages.withLock { $0 += 1; return $0 }
+            let isSearch = request.url?.lastPathComponent == "search.messages"
+            let ts = "\(10 - page).5"
+            let body = isSearch
+                ? #"{"ok":true,"messages":{"matches":[{"channel":{"id":"D1"},"type":"im","ts":"\#(ts)"}],"pagination":{"page_count":2}}}"#
+                : #"{"ok":true,"messages":[{"ts":"\#(ts)"}],"response_metadata":{"next_cursor":"\#(page < 4 ? "n" : "")"}}"#
+            return (Data(body.utf8), HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        #expect(try await client.search("is:dm", since: 0).count == 2)
+        #expect(try await client.replies("C1", "1.0", since: 0).count == 2)
+    }
+
+    @Test func claudeRunsWithoutTools() async throws {
+        _ = try? await ClaudeDetector { arguments, _ in
+            #expect(arguments.firstIndex(of: "--tools").map { arguments[$0 + 1] } == "")
+            #expect(Set(["--safe-mode", "--strict-mcp-config", "--no-session-persistence"]).isSubset(of: arguments))
+            return Data()
+        }.requests(in: AskQuestion(now: "", user_name: "", conversation: "", open_todos: [], messages: []))
+    }
+
+    @Test func aMessageThatCannotBeSavedIsNotConfirmed() async throws {
+        let socket = FakeSocket()
+        socket.push(#"{"type":"hello","num_connections":1}"#)
+        socket.push(
+            #"{"type":"events_api","envelope_id":"a","payload":{"event":{"type":"message","channel":"D1","channel_type":"im","user":"U2","text":"x","ts":"1.0"}}}"#)
+        socket.push(#"{"type":"disconnect","reason":"refresh_requested"}"#)
+        _ = try await SlackLive(socket: socket).run(
+            onReady: {}, onReaction: { _ in }, onPost: { _ in throw StoreError.timedOut })
+        #expect(socket.sent.withLock { $0.isEmpty })
     }
 
     @Test func longConversationsAreSplit() {

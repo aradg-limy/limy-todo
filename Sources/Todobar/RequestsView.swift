@@ -52,7 +52,8 @@ struct RequestsView: View {
                     + (found.trialMissed > 0 ? " You added \(found.trialMissed) that were missed." : ""))
                 .font(.system(size: 15, weight: .medium))
             }
-            Text("Look through the list below for anything that was missed. If the results are good, new requests can go straight to your list.")
+            Text((finder.skipped.isEmpty ? "" : "Look through the list below for anything that was missed. ")
+                + "If the results are good, new requests can go straight to your list.")
                 .foregroundStyle(Theme.soft)
                 .fixedSize(horizontal: false, vertical: true)
             ChipButton(title: "Add new requests automatically") { Task { await finder.setOn(true) } }
@@ -142,7 +143,7 @@ struct RequestSettings: View {
                 Spacer()
                 if finder.found.watch.hasTrial || finder.isOn {
                     ChipButton(title: "Open list", action: review)
-                } else {
+                } else if finder.isLoaded {
                     ChipButton(title: "Check the last 3 days") {
                         Task { await finder.startTrial() }
                         review()

@@ -27,6 +27,7 @@ final class FakeSlack: Sendable {
         var isOffline = false
         var mentions: Set<String> = []
         var brokenChannels: Set<String> = []
+        var unlinkable: Set<String> = []
         var badGateway: Set<String> = []
         var messageLimit: Int?
         var calls: [(method: String, values: [String: String], token: String)] = []
@@ -152,6 +153,9 @@ final class FakeSlack: Sendable {
             guard let message = state.messages[key] else { return ["ok": false, "error": "message_not_found"] }
             return ["type": "message", "channel": key.channel, "message": json(key, message)]
         case "chat.getPermalink":
+            if state.unlinkable.contains(values["message_ts"] ?? "") {
+                return ["ok": false, "error": "message_not_found"]
+            }
             return ["permalink": "https://sample.slack.com/archives/\(key.channel)/p1"]
         case "users.info":
             let names = ["U1": "Noam", "U2": "Dana", "UB": "Robot"]

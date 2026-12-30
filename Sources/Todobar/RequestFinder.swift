@@ -10,6 +10,7 @@ final class RequestFinder {
     private(set) var saveProblem: String?
     private(set) var isOverdue = false
     private(set) var isHeldBySlack = false
+    private(set) var isLoaded = false
 
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onNew: (([NewAsk]) -> Void)?
@@ -22,6 +23,8 @@ final class RequestFinder {
     @ObservationIgnored private var sleeper: Task<Void, Never>?
     @ObservationIgnored private var pokes = 0
     @ObservationIgnored private var nextCatchUp = Date.distantPast
+    @ObservationIgnored private var requestedAt = Date.distantPast
+    @ObservationIgnored private var announcedAt = Date.distantPast
     @ObservationIgnored private var pass: Pass?
     @ObservationIgnored private var slackUntil = Date.distantPast
     @ObservationIgnored private var claudeUntil = Date.distantPast
@@ -35,6 +38,7 @@ final class RequestFinder {
         let isTrial: Bool
         let startedAt = Date.now
         var hasSearched = false
+        var retries = 0
     }
 
     init(store: TodoStore, detector: any RequestDetector) {
@@ -108,15 +112,25 @@ final class RequestFinder {
     }
 
     func reload() async {
-        guard let loaded = try? await store.foundRequests(), loaded != found else { return }
-        found = loaded
+        guard let loaded = try? await store.foundRequests() else { return }
+        if loaded != found { found = loaded }
+        if !isLoaded { isLoaded = true }
+    }
+
+    func loadIfNeeded() async {
+        if !isLoaded { await reload() }
     }
 
     func show(_ requests: FoundRequests) { found = requests }
 
     func connected() {
-        nextCatchUp = .now
+        requestCatchUp()
         poke()
+    }
+
+    private func requestCatchUp() {
+        requestedAt = .now
+        nextCatchUp = requestedAt
     }
 
     func received(_ post: SlackPost) async throws {
@@ -125,11 +139,11 @@ final class RequestFinder {
     }
 
     func startTrial() async {
-        nextCatchUp = .now
+        requestCatchUp()
         await change(retriesClaude: true) { try await $0.startTrial() }
     }
     func setOn(_ isOn: Bool) async {
-        nextCatchUp = .now
+        requestCatchUp()
         await change(retriesClaude: true) { try await $0.setWatching(isOn) }
     }
     func answer(_ request: FoundRequest, isRequest: Bool) async {
@@ -179,9 +193,11 @@ final class RequestFinder {
         guard Date.now >= nextCatchUp else { return }
         do {
             let watch = try await store.watch()
-            guard watch.isLoadingTrial || watch.is_on else { return }
+            guard watch.isLoadingTrial || watch.is_on else {
+                (pass, catchUpProblem) = (nil, nil)
+                return
+            }
             isBusy = true
-            let wanted = nextCatchUp
             var current = pass.flatMap { $0.isTrial == watch.isLoadingTrial ? $0 : nil }
                 ?? Pass(isTrial: watch.isLoadingTrial)
             let began = current.startedAt.timeIntervalSince1970
@@ -194,7 +210,15 @@ final class RequestFinder {
                 current.hasSearched = true
                 pass = current
             }
-            try await job.readThreads(from: start, notBefore: floor, pass: began, isTrial: current.isTrial)
+            let isComplete = try await job.readThreads(
+                from: start, notBefore: floor, pass: began, isTrial: current.isTrial,
+                skipsBroken: current.retries == 10)
+            guard isComplete else {
+                current.retries += 1
+                pass = current
+                nextCatchUp = .now.addingTimeInterval(60)
+                return
+            }
             if current.isTrial {
                 try await store.finishLoadingTrial(startedAt: current.startedAt)
             } else {
@@ -202,7 +226,7 @@ final class RequestFinder {
             }
             pass = nil
             catchUpProblem = nil
-            if nextCatchUp == wanted { nextCatchUp = .now.addingTimeInterval(3600) }
+            nextCatchUp = requestedAt > current.startedAt ? .now : .now.addingTimeInterval(3600)
         } catch SlackError.rateLimited(let seconds) {
             hold(seconds)
         } catch {
@@ -214,12 +238,8 @@ final class RequestFinder {
 
     private func check(_ job: AskFinder) async {
         do {
+            try await accept()
             while !Task.isCancelled {
-                let added = try await store.acceptNew()
-                if !added.isEmpty {
-                    fresh += added
-                    onChange?()
-                }
                 switch try await job.checkNext() {
                 case .idle:
                     if found.waiting == 0 { checkProblem = nil }
@@ -230,6 +250,7 @@ final class RequestFinder {
                     unreadable = 0
                     checkProblem = nil
                 }
+                try await accept()
                 report()
                 await reload()
             }
@@ -258,6 +279,15 @@ final class RequestFinder {
         }
     }
 
+    private func accept() async throws {
+        let added = try await store.acceptNew()
+        if !added.isEmpty {
+            fresh += added
+            onChange?()
+        }
+        if Date.now.timeIntervalSince(announcedAt) > 60 { announce() }
+    }
+
     private func text(for error: any Error) -> String {
         switch error {
         case SlackError.unauthorized: "Slack refused the user token"
@@ -279,8 +309,13 @@ final class RequestFinder {
             isOverdue = false
             return
         }
+        guard isActive else {
+            failingSince = nil
+            isOverdue = false
+            return
+        }
         if failingSince == nil { failingSince = .now }
-        guard let failingSince, !isOverdue, isActive,
+        guard let failingSince, !isOverdue,
             failingSince.duration(to: .now) > .seconds(patience)
         else { return }
         isOverdue = true
@@ -291,10 +326,15 @@ final class RequestFinder {
         guard !fresh.isEmpty else { return }
         onNew?(fresh)
         fresh = []
+        announcedAt = .now
     }
 
     private func rest(since seen: Int) async {
-        let due = (try? await store.nextCheck()) ?? nil
+        let soon = Date.now.addingTimeInterval(15)
+        var due: Date?
+        do { due = try await store.nextCheck() } catch { due = soon }
+        if !isLoaded { due = soon }
+        if checkProblem != nil, claudeUntil > .now { due = min(due ?? claudeUntil, claudeUntil) }
         let catchUp = isOn || found.watch.isLoadingTrial ? max(nextCatchUp, slackUntil) : .distantFuture
         let next = min(catchUp, max(due ?? .distantFuture, slackUntil, claudeUntil))
         let wait = min(max(next.timeIntervalSinceNow, 0.2), 3600)
