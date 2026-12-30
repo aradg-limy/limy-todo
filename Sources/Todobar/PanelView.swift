@@ -27,6 +27,7 @@ struct PanelView: View {
                     case .today: TodayView(model: model)
                     case .removed: RemovedView(model: model)
                     case .settings: SettingsView(model: model)
+                    case .requests: RequestsView(model: model)
                     }
                 }
                 .padding(.horizontal, 8)
@@ -71,6 +72,7 @@ struct PanelView: View {
         case .today: "Today"
         case .removed: "Removed"
         case .settings: "Settings"
+        case .requests: "Slack requests"
         }
     }
 
@@ -116,6 +118,11 @@ struct PanelView: View {
         HStack(spacing: 6) {
             Button("Removed (\(model.removed.count))") { model.screen = .removed }
                 .buttonStyle(.plain)
+            if model.slack.isConnected, model.slack.finder.isOn {
+                Button("Skipped (\(model.slack.finder.skipped.count))") { model.screen = .requests }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 8)
+            }
             Spacer()
             Circle().fill(isHealthy ? Theme.good : Theme.accent).frame(width: 8, height: 8)
             switch model.connection {
@@ -156,6 +163,9 @@ struct PanelView: View {
         case .off, .connecting, .working: break
         }
         if let text = model.slack.liveProblem, model.slack.isConnected { return text }
+        if model.slack.isConnected, model.slack.finder.isActive, let text = model.slack.finder.problem {
+            return text
+        }
         switch model.calendar.state {
         case .failing(let text): return text
         case .denied where model.calendar.needsAttention: return model.calendar.summary

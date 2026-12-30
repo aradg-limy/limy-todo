@@ -40,7 +40,7 @@ extension TodoStore {
             )
             delete from todos t using slack_items i, changed c
             where not c.active and i.todo_id = t.id and i.channel = c.channel and i.ts = c.ts
-              and i.todo_ref is null and t.status in ('open', 'snoozed')
+              and i.todo_ref is null and not i.is_ask and t.status in ('open', 'snoozed')
               and not exists (
                 select 1 from slack_marks m
                 where m.channel = c.channel and m.ts = c.ts and m.emoji <> c.emoji
@@ -291,20 +291,26 @@ extension TodoStore {
         ])
     }
 
-    func slackName(_ id: String) async throws -> String? {
-        try await strings(
+    func slackName(_ id: String) async throws -> SlackName? {
+        struct Row: Decodable {
+            let name: String
+            let is_bot: Bool
+        }
+        return try await strings(
             """
-            select name from slack_names
+            select jsonb_build_object('name', name, 'is_bot', is_bot)::text from slack_names
             where id = \(id) and fetched_at > now() - interval '7 days'
             """
-        ).first
+        ).first.map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }
+            .map { SlackName(name: $0.name, isBot: $0.is_bot) }
     }
 
-    func setSlackName(_ id: String, _ name: String) async throws {
+    func setSlackName(_ id: String, _ name: String, isBot: Bool = false) async throws {
         try await run(
             """
-            insert into slack_names (id, name) values (\(id), \(name))
-            on conflict (id) do update set name = excluded.name, fetched_at = now()
+            insert into slack_names (id, name, is_bot) values (\(id), \(name), \(isBot))
+            on conflict (id) do update
+            set name = excluded.name, is_bot = excluded.is_bot, fetched_at = now()
             """)
     }
 
@@ -390,6 +396,10 @@ extension TodoStore {
             "delete from slack_marks",
             "delete from slack_scans",
             "delete from slack_names",
+            "delete from slack_checks",
+            "delete from slack_threads",
+            "delete from slack_mutes",
+            "delete from slack_watch",
             "delete from source_health where source = 'slack'",
         ])
     }

@@ -54,6 +54,7 @@ final class SlackConnector {
     @ObservationIgnored private let openSocket: OpenSocket
     @ObservationIgnored private var tokens: SlackTokens?
     @ObservationIgnored private var identity: SlackIdentity?
+    @ObservationIgnored let finder: RequestFinder
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private var sleeper: Task<Void, Never>?
@@ -64,12 +65,14 @@ final class SlackConnector {
 
     init(
         store: TodoStore, vault: Vault, transport: @escaping SlackClient.Transport = LinearClient.network,
-        openSocket: @escaping OpenSocket = { SlackWebSocket($0) }
+        openSocket: @escaping OpenSocket = { SlackWebSocket($0) },
+        detector: any RequestDetector = NoDetector()
     ) {
         self.store = store
         self.vault = vault
         self.transport = transport
         self.openSocket = openSocket
+        finder = RequestFinder(store: store, detector: detector)
     }
 
     var isConnected: Bool { tokens != nil && state != .off && state != .needsKeychain }
@@ -176,6 +179,7 @@ final class SlackConnector {
         listener?.cancel()
         await loop?.value
         await listener?.value
+        await finder.stop()
         isLive = false
     }
 
@@ -264,6 +268,7 @@ final class SlackConnector {
             state = .badKey
             failed("Slack refused the user token")
             listener?.cancel()
+            await finder.stop()
             return false
         } catch SlackError.rateLimited(let seconds) {
             retry(after: seconds)
@@ -289,6 +294,7 @@ final class SlackConnector {
         let found = try await client.identity()
         identity = found
         workspace = found.team
+        finder.attach(client, me: found.user_id)
         listen(client, me: found.user_id)
         return found.user_id
     }
@@ -323,7 +329,8 @@ final class SlackConnector {
                     let socket = openSocket(try await client.socketAddress())
                     let ending = try await SlackLive(socket: socket).run(
                         onReady: { [weak self] in await self?.ready() },
-                        onReaction: { [weak self] in try await self?.received($0, me: me) })
+                        onReaction: { [weak self] in try await self?.received($0, me: me) },
+                        onPost: { [weak self] in try await self?.finder.received($0) })
                     if ending == .disabled {
                         self?.liveProblem = "Socket Mode is off in your Slack app"
                         wait = 300
@@ -350,6 +357,7 @@ final class SlackConnector {
         needsAppToken = false
         nextScan = .now
         changed()
+        finder.connected()
     }
 
     private func received(_ reaction: SlackReaction, me: String) async throws {
@@ -373,6 +381,10 @@ final class SlackConnector {
         }
         Task { try? await store.recordFailure(.slack, problem) }
     }
+}
+
+struct NoDetector: RequestDetector {
+    func requests(in question: AskQuestion) async throws -> [AskAnswer] { throw DetectorError.notInstalled }
 }
 
 extension SlackError {

@@ -128,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let count = model.badge
             let down = model.isUnavailable || model.linear.needsAttention
                 || model.calendar.needsAttention || model.slack.needsAttention
+                || model.slack.finder.needsAttention
             let label = "Todos, \(count) open" + (down ? ", needs attention" : "")
             item?.button?.image = NSImage(
                 systemSymbolName: down ? "exclamationmark.square" : "checkmark.square",
@@ -250,7 +251,8 @@ enum Main {
         guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { exit(0) }
 
         let store = TodoStore(socketPath: paths.socket, database: "todobar")
-        let model = AppModel(store: store)
+        let model = AppModel(
+            store: store, detector: ClaudeDetector(folder: paths.home.appending(path: "claude")))
         let delegate = AppDelegate(model: model)
         let app = NSApplication.shared
         app.delegate = delegate
@@ -262,8 +264,10 @@ enum Main {
             app.appearance = NSAppearance(
                 named: CommandLine.arguments.contains("--dark") ? .darkAqua : .aqua)
             if CommandLine.arguments.contains("--settings") { model.screen = .settings }
+            if CommandLine.arguments.contains("--requests") { model.screen = .requests }
             Task {
                 try? await Task.sleep(for: .seconds(4))
+                await model.slack.finder.reload()
                 model.selected = model.open.first?.id
                 try? await Task.sleep(for: .seconds(1))
                 delegate.snapshot(to: path)

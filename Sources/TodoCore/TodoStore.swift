@@ -108,7 +108,7 @@ public final class TodoStore: Sendable {
                   and (l.todo_id is null or l.in_scope)
                   and (s.todo_id is null or s.in_scope)
                   and not (t.status = 'removed' and s.todo_id is not null
-                           and (s.is_missing or (s.todo_ref is null and not exists (
+                           and (s.is_missing or (s.todo_ref is null and not s.is_ask and not exists (
                              select 1 from slack_marks k
                              where k.channel = s.channel and k.ts = s.ts and k.active))))
                   and (m.todo_id is null or (m.starts_at < \(tomorrow) and m.ends_at > \(today)))
@@ -221,6 +221,7 @@ public final class TodoStore: Sendable {
             where status = 'removed' and source = 'slack' and closed_at < \(old)
               and title <> 'Slack message'
             """)
+        try await cleanUpRequests(now: now)
     }
 
     private func change(_ id: UUID, to status: Status, until: Date?, now: Date) async throws -> Bool {
@@ -373,7 +374,8 @@ private struct MeetingRow: Decodable {
 }
 
 private struct MessageRow: Decodable {
-    let author, place, permalink, todo_ref, problem: String?
+    let author, place, permalink, todo_ref, problem, due_on: String?
+    let is_ask, has_replied: Bool
 
     static func decode(_ text: String) throws -> MessageRow {
         try JSONDecoder().decode(MessageRow.self, from: Data(text.utf8))
@@ -382,6 +384,7 @@ private struct MessageRow: Decodable {
     func info(isWaiting: Bool) -> MessageInfo {
         MessageInfo(
             author: author, place: place, permalink: permalink, isSlackTodo: todo_ref != nil,
-            isWaiting: isWaiting, problem: problem)
+            isWaiting: isWaiting, problem: problem, isAsk: is_ask, hasReplied: has_replied,
+            due: due_on.flatMap(SlackText.day))
     }
 }

@@ -199,5 +199,68 @@ enum Migrations {
             $$
             """,
         ],
+        [
+            """
+            create table slack_checks (
+              channel text not null,
+              ts text not null,
+              conversation text not null,
+              kind text not null check (kind in ('dm', 'group', 'mention', 'thread')),
+              state text not null default 'waiting' check (state in (
+                'waiting', 'ask', 'skip', 'followup', 'failed', 'gone', 'added', 'yes', 'no', 'missed')),
+              is_trial boolean not null,
+              found_at timestamptz not null,
+              check_after timestamptz,
+              checked_at timestamptz,
+              attempts integer not null default 0,
+              author text,
+              place text,
+              snippet text,
+              title text,
+              permalink text,
+              due_on date,
+              confidence text,
+              has_replied boolean not null default false,
+              primary key (channel, ts)
+            )
+            """,
+            "create index slack_checks_waiting on slack_checks (found_at) where state = 'waiting'",
+            """
+            create table slack_threads (
+              channel text not null,
+              conversation text not null,
+              last_at double precision not null,
+              primary key (channel, conversation)
+            )
+            """,
+            """
+            create table slack_mutes (
+              channel text not null,
+              conversation text not null,
+              name text not null,
+              primary key (channel, conversation)
+            )
+            """,
+            """
+            create table slack_watch (
+              id integer primary key default 1 check (id = 1),
+              is_on boolean not null default false,
+              trial_from double precision,
+              trial_loaded_at timestamptz,
+              caught_up_to double precision,
+              calls_since timestamptz,
+              calls integer not null default 0
+            )
+            """,
+            """
+            alter table slack_items
+              add column is_ask boolean not null default false,
+              add column conversation text,
+              add column due_on date,
+              add column has_replied boolean not null default false
+            """,
+            "delete from slack_names",
+            "alter table slack_names add column is_bot boolean not null default false",
+        ],
     ]
 }

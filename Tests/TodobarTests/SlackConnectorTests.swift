@@ -27,6 +27,7 @@ final class LiveSlack: Sendable {
     let messageDelay = Mutex(Duration.zero)
     let loginDelay = Mutex(Duration.zero)
     let marks = Mutex<[String: String]>([:])
+    let directs = Mutex<[String]>([])
 
     var transport: LinearClient.Transport {
         { [self] request in
@@ -54,7 +55,16 @@ final class LiveSlack: Sendable {
             case "reactions.get": ["message": message(String(wanted ?? ""))]
             case "chat.getPermalink": ["permalink": "https://sample.slack.com/archives/C1/p1"]
             case "users.info": ["user": ["name": "dana"]]
-            case "conversations.info": ["channel": ["name": "product"]]
+            case "conversations.info": ["channel": ["is_im": true]]
+            case "search.messages":
+                [
+                    "messages": [
+                        "matches": form.contains("is%3Adm") ? directs.withLock { $0 }.map {
+                            ["type": "im", "ts": $0, "text": "Send it", "user": "U2", "channel": ["id": "D1"]]
+                        } : []
+                    ]
+                ]
+            case "conversations.history": ["messages": directs.withLock { $0 }.map(message)]
             default: ["ok": false, "error": "unknown_method"]
             }
             if let error = errors.withLock({ $0[method] }) { body = ["ok": false, "error": error] }
@@ -73,12 +83,26 @@ final class LiveSlack: Sendable {
         }
     }
 
+    func say(_ ts: String) {
+        sockets.withLock { $0.last }?.push(
+            #"{"type":"events_api","envelope_id":"m","payload":{"event":{"type":"message","channel":"D1","channel_type":"im","user":"U2","text":"Send it","ts":"\#(ts)"}}}"#)
+    }
+
     func count(_ method: String) -> Int { calls.withLock { $0.count { $0 == method } } }
 
     func react(_ kind: String, _ emoji: String, _ person: String, _ at: String, ts: String = "1.1") {
         if person == "U1" { marks.withLock { $0[ts] = kind == "reaction_added" ? emoji : nil } }
         sockets.withLock { $0.last }?.push(
             #"{"type":"events_api","envelope_id":"e","payload":{"event":{"type":"\#(kind)","user":"\#(person)","reaction":"\#(emoji)","event_ts":"\#(at)","item":{"type":"message","channel":"C1","ts":"\#(ts)"}}}}"#)
+    }
+}
+
+struct YesDetector: RequestDetector {
+    var problem: DetectorError?
+
+    func requests(in question: AskQuestion) async throws -> [AskAnswer] {
+        if let problem { throw problem }
+        return question.messages.filter(\.is_new).map { AskAnswer(message: $0.id, title: $0.text) }
     }
 }
 
@@ -123,6 +147,68 @@ extension AppModelTests {
             #expect(await eventually { slack.sockets.withLock { $0.count } == 2 && model.slack.isLive })
             await model.slack.stop()
         }
+    }
+
+    @Test func theReviewLeadsToTodosAndThenToAutomaticOnes() async throws {
+        let slack = LiveSlack()
+        slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
+        try await with(slack.transport, slack.open, Vault(), YesDetector()) { model, store in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive && model.slack.state == .working })
+            #expect(slack.count("search.messages") == 0)
+            let finder = model.slack.finder
+            await finder.startTrial()
+            #expect(await eventually { finder.toReview.count == 1 })
+            #expect(model.messages.isEmpty)
+            await finder.answer(finder.toReview[0], isRequest: true)
+            #expect(await eventually { model.messages.map(\.title) == ["Send the report"] })
+            #expect(finder.toReview.isEmpty && finder.found.trialYes == 1)
+            slack.say("5.5")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(finder.found.waiting == 0)
+            await finder.setOn(true)
+            slack.say("6.6")
+            #expect(await eventually { finder.found.waiting == 1 })
+            #expect(finder.problem == nil)
+            await model.slack.stop()
+        }
+    }
+
+    @Test func aLoggedOutClaudeIsShown() async throws {
+        let slack = LiveSlack()
+        slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
+        try await with(slack.transport, slack.open, Vault(), YesDetector(problem: .loggedOut)) { model, _ in
+            model.slack.finder.patience = 0
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive })
+            await model.slack.finder.startTrial()
+            #expect(await eventually { model.slack.finder.problem == "Claude Code needs you to log in again" })
+            #expect(await eventually { model.slack.finder.needsAttention })
+            #expect(model.slack.finder.found.waiting == 1)
+            #expect(model.slack.state == .working)
+            await model.slack.stop()
+        }
+    }
+
+    @Test func onlyClearUnansweredRequestsNotify() {
+        func ask(_ title: String, _ isUrgent: Bool = true) -> NewAsk {
+            NewAsk(todo: UUID(), title: title, author: "Dana", isUrgent: isUrgent)
+        }
+        #expect(AskNotice.plan([ask("a", false)]).isEmpty)
+        #expect(AskNotice.plan([ask("a"), ask("b", false)]).map(\.title) == ["Dana on Slack"])
+        let many = AskNotice.plan(["a", "b", "c", "d"].map { ask($0) })
+        #expect(many.map(\.title) == ["4 new requests on Slack"])
+        #expect(many.first?.todo == nil)
+    }
+
+    @Test func dueDatesReadNaturally() {
+        let now = Date(timeIntervalSince1970: 1_798_553_700)
+        func text(_ days: Double) -> String? {
+            Due.text(Calendar.current.startOfDay(for: now.addingTimeInterval(days * 86400)), now: now)
+        }
+        #expect(Due.text(nil) == nil)
+        #expect([text(0), text(1)] == ["due today", "due tomorrow"])
+        #expect(text(-2)?.hasPrefix("was due") == true)
     }
 
     @Test func aMarkMadeWhileBusyShowsUpAtOnce() async throws {

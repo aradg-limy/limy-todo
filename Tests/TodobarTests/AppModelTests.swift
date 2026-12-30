@@ -30,12 +30,13 @@ import TodoCore
         _ transport: @escaping LinearClient.Transport = LinearClient.network,
         _ openSocket: @escaping SlackConnector.OpenSocket = { SlackWebSocket($0) },
         _ vault: Vault = Vault(),
+        _ detector: any RequestDetector = NoDetector(),
         _ body: (AppModel, String) async throws -> Void
     ) async throws {
         let name = "m_" + UUID().uuidString.replacing("-", with: "").lowercased()
         try await admin("create database \(name)")
         let store = TodoStore(socketPath: Self.socket, database: name, timeout: .seconds(1))
-        let model = AppModel(store: store, vault: vault, transport: transport, openSocket: openSocket)
+        let model = AppModel(store: store, vault: vault, transport: transport, openSocket: openSocket, detector: detector)
         model.start()
         #expect(await eventually { model.connection == .ready })
         do { try await body(model, name) } catch {

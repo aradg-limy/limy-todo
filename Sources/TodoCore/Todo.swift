@@ -50,10 +50,14 @@ public struct MessageInfo: Sendable, Equatable {
     public let isSlackTodo: Bool
     public let isWaiting: Bool
     public let problem: String?
+    public let isAsk: Bool
+    public let hasReplied: Bool
+    public let due: Date?
 
     public init(
         author: String?, place: String?, permalink: String?, isSlackTodo: Bool = false,
-        isWaiting: Bool = false, problem: String? = nil
+        isWaiting: Bool = false, problem: String? = nil, isAsk: Bool = false, hasReplied: Bool = false,
+        due: Date? = nil
     ) {
         self.author = author
         self.place = place
@@ -61,6 +65,9 @@ public struct MessageInfo: Sendable, Equatable {
         self.isSlackTodo = isSlackTodo
         self.isWaiting = isWaiting
         self.problem = problem
+        self.isAsk = isAsk
+        self.hasReplied = hasReplied
+        self.due = due
     }
 }
 

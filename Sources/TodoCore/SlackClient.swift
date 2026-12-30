@@ -55,6 +55,11 @@ struct SlackMarkKey: Sendable, Hashable, Codable {
     let emoji: String
 }
 
+struct SlackName: Sendable, Equatable {
+    let name: String
+    let isBot: Bool
+}
+
 struct SlackTodo: Sendable, Equatable, Decodable {
     let id: String
     let title: String?
@@ -95,6 +100,27 @@ struct SlackMessage: Sendable, Decodable {
     let reactions: [Reaction]?
     let files: [File]?
     let attachments: [Attachment]?
+    let thread_ts: String?
+    let parent_user_id: String?
+    let bot_id: String?
+    let subtype: String?
+
+    var time: Double { Double(ts) ?? 0 }
+    var isFromAPerson: Bool {
+        SlackGate.isWrittenByAPerson(user: user, bot: bot_id, subtype: subtype)
+    }
+
+    func words(_ names: [String: String]) -> String {
+        let files = (files ?? []).compactMap { $0.title ?? $0.name }.map { "[file: \($0)]" }
+        let text = SlackText.plain(text ?? "", names: names)
+        return String(([text] + files).filter { !$0.isEmpty }.joined(separator: " ").prefix(1500))
+    }
+
+    func post(in channel: String, thread: String) -> SlackPost {
+        SlackPost(
+            channel: channel, ts: ts, channelType: "channel", thread: thread_ts ?? thread,
+            parentUser: parent_user_id, user: user, text: text, bot: bot_id, subtype: subtype)
+    }
 
     func isMarked(_ emoji: String, by person: String) -> Bool {
         reactions?.contains { $0.name == emoji && $0.users?.contains(person) == true } == true
@@ -182,6 +208,87 @@ public struct SlackClient: Sendable {
         return answer.message
     }
 
+    func history(
+        _ channel: String, after: String? = nil, until: String, limit: Int
+    ) async throws -> [SlackMessage] {
+        struct Answer: Decodable { let messages: [SlackMessage] }
+        let answer: Answer = try await call(
+            "conversations.history",
+            ["channel": channel, "latest": until, "limit": "\(limit)", "inclusive": after == nil ? "true" : "false"]
+                .adding("oldest", after))
+        return answer.messages
+    }
+
+    func history(
+        _ channel: String, after: String, until: Double, limit: Int
+    ) async throws -> [SlackMessage] {
+        try await history(channel, after: after, until: String(format: "%.6f", until), limit: limit)
+    }
+
+    func replies(_ channel: String, _ thread: String, since: Double) async throws -> [SlackMessage] {
+        struct Answer: Decodable {
+            let messages: [SlackMessage]
+            let response_metadata: Paging?
+        }
+        var found: [SlackMessage] = []
+        try await eachPage { cursor in
+            let answer: Answer = try await call(
+                "conversations.replies",
+                [
+                    "channel": channel, "ts": thread, "limit": "200", "inclusive": "true",
+                    "oldest": String(format: "%.6f", max(since, 0)),
+                ].adding("cursor", cursor))
+            found += answer.messages
+            return answer.response_metadata?.next_cursor
+        }
+        return found
+    }
+
+    func search(_ words: String, since: Double) async throws -> [SlackPost] {
+        struct Answer: Decodable {
+            struct Found: Decodable {
+                struct Match: Decodable {
+                    struct Channel: Decodable {
+                        let id: String
+                        let is_mpim: Bool?
+                    }
+                    let type: String?
+                    let channel: Channel
+                    let ts: String
+                    let user: String?
+                    let text: String?
+                    let permalink: String?
+                }
+                struct Pagination: Decodable { let page_count: Int }
+                let matches: [Match]
+                let pagination: Pagination?
+            }
+            let messages: Found
+        }
+        let day = Date(timeIntervalSince1970: since - 2 * 86400)
+            .formatted(.iso8601.year().month().day())
+        var found: [SlackPost] = []
+        for page in 1...30 {
+            let answer: Answer = try await call(
+                "search.messages",
+                [
+                    "query": "\(words) after:\(day)", "count": "100", "page": "\(page)",
+                    "sort": "timestamp", "sort_dir": "desc",
+                ])
+            for match in answer.messages.matches where Double(match.ts) ?? 0 >= since {
+                let items = match.permalink.flatMap(URLComponents.init(string:))?.queryItems
+                found.append(SlackPost(
+                    channel: match.channel.id, ts: match.ts,
+                    channelType: match.channel.is_mpim == true ? "mpim" : match.type == "im" ? "im" : "channel",
+                    thread: items?.first { $0.name == "thread_ts" }?.value, user: match.user,
+                    text: match.text))
+            }
+            let oldest = answer.messages.matches.last.flatMap { Double($0.ts) } ?? 0
+            guard oldest >= since, page < answer.messages.pagination?.page_count ?? 0 else { break }
+        }
+        return found
+    }
+
     func permalink(_ key: SlackMessageKey) async throws -> String {
         struct Answer: Decodable { let permalink: String }
         let answer: Answer = try await call(
@@ -189,7 +296,7 @@ public struct SlackClient: Sendable {
         return answer.permalink
     }
 
-    func personName(_ id: String) async throws -> String {
+    func person(_ id: String) async throws -> SlackName {
         struct Answer: Decodable {
             struct User: Decodable {
                 struct Profile: Decodable {
@@ -197,13 +304,15 @@ public struct SlackClient: Sendable {
                     let real_name: String?
                 }
                 let name: String?
+                let is_bot: Bool?
                 let profile: Profile?
             }
             let user: User
         }
         let user = (try await call("users.info", ["user": id]) as Answer).user
-        return [user.profile?.display_name, user.profile?.real_name, user.name]
+        let name = [user.profile?.display_name, user.profile?.real_name, user.name]
             .compactMap { $0 }.first { !$0.isEmpty } ?? "someone"
+        return SlackName(name: name, isBot: user.is_bot == true)
     }
 
     func placeName(_ id: String) async throws -> String {

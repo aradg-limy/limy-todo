@@ -8,13 +8,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private static let prefix = "meeting-"
 
     var onOpen: (() -> Void)?
+    var onAsk: ((UUID, _ isDone: Bool) -> Void)?
     private lazy var center = UNUserNotificationCenter.current()
 
     func prepare() {
         guard Self.isAvailable else { return }
         let join = UNNotificationAction(identifier: "join", title: "Join")
+        let done = UNNotificationAction(identifier: "done", title: "Done")
+        let hide = UNNotificationAction(identifier: "hide", title: "Not relevant")
         center.setNotificationCategories([
-            UNNotificationCategory(identifier: "meeting-link", actions: [join], intentIdentifiers: [])
+            UNNotificationCategory(identifier: "meeting-link", actions: [join], intentIdentifiers: []),
+            UNNotificationCategory(identifier: "ask", actions: [done, hide], intentIdentifiers: []),
         ])
         center.delegate = self
     }
@@ -65,6 +69,27 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.add(UNNotificationRequest(identifier: "trouble-\(source)", content: content, trigger: nil))
     }
 
+    func asked(_ asks: [NewAsk]) {
+        guard Self.isAvailable else { return }
+        let requests = AskNotice.plan(asks).map { notice in
+            let content = UNMutableNotificationContent()
+            content.title = notice.title
+            content.body = notice.body
+            content.sound = .default
+            if let todo = notice.todo {
+                content.categoryIdentifier = "ask"
+                content.userInfo = ["todo": todo.uuidString]
+            }
+            return UNNotificationRequest(
+                identifier: "ask-\(notice.todo?.uuidString ?? "many")", content: content, trigger: nil)
+        }
+        guard !requests.isEmpty else { return }
+        Task {
+            await requestAccess()
+            for request in requests { try? await center.add(request) }
+        }
+    }
+
     func refused(_ refusal: Refusal) {
         guard Self.isAvailable else { return }
         let content = UNMutableNotificationContent()
@@ -90,15 +115,42 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     ) async {
         let action = response.actionIdentifier
         let link = response.notification.request.content.userInfo["join"] as? String
-        await respond(action, link)
+        let todo = (response.notification.request.content.userInfo["todo"] as? String).flatMap(UUID.init)
+        await respond(action, link, todo)
     }
 
-    private func respond(_ action: String, _ link: String?) {
-        if action == "join" { Links.join(link) } else if action != UNNotificationDismissActionIdentifier { onOpen?() }
+    private func respond(_ action: String, _ link: String?, _ todo: UUID?) {
+        if let todo, action == "done" || action == "hide" { onAsk?(todo, action == "done") }
+        else if action == "join" { Links.join(link) } else if action != UNNotificationDismissActionIdentifier { onOpen?() }
+    }
+}
+
+struct AskNotice: Equatable {
+    let title: String
+    let body: String
+    let todo: UUID?
+
+    static func plan(_ asks: [NewAsk]) -> [AskNotice] {
+        let urgent = asks.filter(\.isUrgent)
+        guard urgent.count <= 3 else {
+            return [AskNotice(
+                title: "\(urgent.count) new requests on Slack",
+                body: urgent.prefix(3).map(\.title).joined(separator: "\n"), todo: nil)]
+        }
+        return urgent.map {
+            AskNotice(title: "\($0.author ?? "Someone") on Slack", body: $0.title, todo: $0.todo)
+        }
     }
 }
 
 enum Links {
+    static func slack(_ link: String) {
+        guard let url = URL(string: link), url.scheme == "https",
+            url.host()?.hasSuffix(".slack.com") == true
+        else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     static func join(_ link: String?) {
         guard let link, let url = URL(string: link), MeetingLink.isAllowed(url) else { return }
         NSWorkspace.shared.open(url)

@@ -6,6 +6,7 @@ struct TodayView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if !model.slack.finder.toReview.isEmpty { reviewButton(model.slack.finder.toReview.count) }
             if model.connection == .starting {
                 note("Opening your list...")
             } else if model.hasNothingLeft, model.search == nil, !model.isUnavailable {
@@ -45,6 +46,24 @@ struct TodayView: View {
             fold("Snoozed", model.snoozed, isOpen: $model.showSnoozed)
             fold("Done today", model.doneTodos, isOpen: $model.showDone)
         }
+    }
+
+    private func reviewButton(_ count: Int) -> some View {
+        Button { model.screen = .requests } label: {
+            HStack {
+                Text(count == 1 ? "1 possible request from Slack" : "\(count) possible requests from Slack")
+                    .fontWeight(.medium)
+                Spacer()
+                Text("Review").fontWeight(.semibold).foregroundStyle(Theme.accent)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(Theme.field, in: .rect(cornerRadius: 9))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 4)
+        .padding(.top, 4)
     }
 
     private func heading(_ title: String, count: Int) -> some View {
@@ -158,7 +177,10 @@ struct TodoRow: View {
         }
         if let message = todo.message {
             if message.isWaiting { return "Not sent to Slack yet" }
-            let origin = [message.author, message.place].compactMap { $0 }.joined(separator: ", ")
+            let origin = Origin.text([
+                message.author, message.place, Due.text(message.due, now: model.now),
+                message.hasReplied ? "you replied" : nil,
+            ].compactMap { $0 })
             return origin.isEmpty ? "Slack to-do" : origin
         }
         if let issue = todo.issue {
@@ -187,13 +209,6 @@ struct TodoRow: View {
             }
         }
         .frame(height: 34)
-    }
-
-    private func openMessage(_ link: String) {
-        guard let url = URL(string: link), url.scheme == "https",
-            url.host()?.hasSuffix(".slack.com") == true
-        else { return }
-        NSWorkspace.shared.open(url)
     }
 
     private func open(_ issue: IssueInfo) {
@@ -227,7 +242,15 @@ struct TodoRow: View {
                 ChipButton(title: "Open in Linear") { open(issue) }
             }
             if let link = todo.message?.permalink {
-                ChipButton(title: "Open in Slack") { openMessage(link) }
+                HStack(spacing: 6) {
+                    ChipButton(title: "Open in Slack") { Links.slack(link) }
+                    if todo.message?.isAsk == true {
+                        ChipButton(title: "Ignore conversation") {
+                            Task { await model.slack.finder.mute(todo.id) }
+                        }
+                        .help("Stop looking for requests in this conversation.")
+                    }
+                }
             }
             if model.snoozing == todo.id {
                 HStack(spacing: 6) {
@@ -276,6 +299,9 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             section("Sources")
             SlackSettings(slack: model.slack, waiting: model.waitingChanges(.slack))
+            if model.slack.isConnected {
+                RequestSettings(finder: model.slack.finder) { model.screen = .requests }
+            }
             LinearSettings(linear: model.linear, waiting: model.waitingChanges(.linear))
             CalendarSettings(calendar: model.calendar)
             section("General")

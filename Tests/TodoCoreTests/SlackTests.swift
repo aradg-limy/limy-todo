@@ -8,6 +8,9 @@ final class FakeSlack: Sendable {
         var text = "Can you review <https://example.com/a|the plan>?"
         var user = "U2"
         var marks: [String: [String]] = [:]
+        var thread: String?
+        var bot: String?
+        var subtype: String?
     }
     struct Todo: Sendable {
         var id: String
@@ -88,10 +91,24 @@ final class FakeSlack: Sendable {
         _ method: String, _ values: [String: String], _ state: inout State
     ) throws -> [String: Any] {
         func json(_ key: SlackMessageKey, _ message: Message) -> [String: Any] {
-            [
+            var item: [String: Any] = [
                 "ts": key.ts, "text": message.text, "user": message.user,
                 "reactions": message.marks.map { ["name": $0.key, "users": $0.value] },
             ]
+            item["thread_ts"] = message.thread
+            item["bot_id"] = message.bot
+            item["subtype"] = message.subtype
+            return item
+        }
+        func messages(_ isWanted: (SlackMessageKey, Message) -> Bool) -> [[String: Any]] {
+            state.messages.filter { isWanted($0.key, $0.value) }.sorted { $0.key.ts < $1.key.ts }
+                .map { json($0.key, $0.value) }
+        }
+        let after = values["oldest"].flatMap(Double.init) ?? 0
+        let until = values["latest"].flatMap(Double.init) ?? .infinity
+        func isInside(_ key: SlackMessageKey) -> Bool {
+            let time = Double(key.ts) ?? 0
+            return values["inclusive"] == "true" ? time >= after && time <= until : time > after && time < until
         }
         func page(_ items: [[String: Any]]) -> (items: [[String: Any]], paging: [String: Any]) {
             let start = Int(values["cursor"]?.replacing("+/=", with: "") ?? "0") ?? 0
@@ -135,9 +152,43 @@ final class FakeSlack: Sendable {
         case "chat.getPermalink":
             return ["permalink": "https://sample.slack.com/archives/\(key.channel)/p1"]
         case "users.info":
-            return ["user": ["name": "x", "profile": ["display_name": values["user"] == "U2" ? "Dana" : "Tom"]]]
+            let names = ["U1": "Noam", "U2": "Dana", "UB": "Robot"]
+            return [
+                "user": [
+                    "name": "x", "is_bot": values["user"] == "UB",
+                    "profile": ["display_name": names[values["user"] ?? ""] ?? "Tom"],
+                ]
+            ]
+        case "conversations.history":
+            let found = messages { $0.channel == values["channel"] && $1.thread == nil && isInside($0) }
+            return ["messages": Array(found.reversed().prefix(Int(values["limit"] ?? "") ?? 100))]
+        case "conversations.replies":
+            let thread = values["ts"] ?? ""
+            let found = messages {
+                $0.channel == values["channel"] && ($0.ts == thread || ($1.thread == thread && isInside($0)))
+            }
+            return found.isEmpty ? ["ok": false, "error": "thread_not_found"] : ["messages": found]
+        case "search.messages":
+            let query = values["query"] ?? ""
+            let found = state.messages.filter { key, message in
+                let isDirect = key.channel.hasPrefix("D") || key.channel.hasPrefix("G")
+                if query.hasPrefix("is:dm") { return isDirect }
+                if query.hasPrefix("from:me") { return message.user == "U1" }
+                return message.text.contains("<@U1>")
+            }.sorted { $0.key.ts > $1.key.ts }.map { key, message in
+                let thread = message.thread.map { "?thread_ts=\($0)&cid=\(key.channel)" } ?? ""
+                return [
+                    "type": key.channel.hasPrefix("D") ? "im" : "message", "ts": key.ts, "text": message.text,
+                    "user": message.user, "channel": ["id": key.channel, "is_mpim": key.channel.hasPrefix("G")],
+                    "permalink": "https://sample.slack.com/archives/\(key.channel)/p1\(thread)",
+                ] as [String: Any]
+            }
+            return ["messages": ["matches": found, "pagination": ["page_count": 1]]]
         case "conversations.info":
-            return ["channel": values["channel"] == "D1" ? ["is_im": true] : ["name": "product"]]
+            let channel = values["channel"] ?? ""
+            if channel.hasPrefix("D") { return ["channel": ["is_im": true]] }
+            if channel.hasPrefix("G") { return ["channel": ["is_mpim": true]] }
+            return ["channel": ["name": "product"]]
         default: return ["ok": false, "error": "unknown_method"]
         }
     }

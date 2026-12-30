@@ -56,7 +56,8 @@ public struct SlackLive: Sendable {
 
     public func run(
         onReady: @Sendable () async -> Void,
-        onReaction: @Sendable (SlackReaction) async throws -> Void
+        onReaction: @Sendable (SlackReaction) async throws -> Void,
+        onPost: @Sendable (SlackPost) async throws -> Void = { _ in }
     ) async throws -> Ending {
         let isAnswered = Mutex(true)
         let monitor = Task { [socket, heartbeat] in
@@ -86,6 +87,9 @@ public struct SlackLive: Sendable {
                 if let reaction = envelope.payload?.event?.reaction {
                     do { try await onReaction(reaction) } catch { continue }
                 }
+                if let post = envelope.payload?.event?.post {
+                    do { try await onPost(post) } catch { continue }
+                }
                 try await socket.send(#"{"envelope_id":"\#(id)"}"#)
             }
         } onCancel: {
@@ -106,10 +110,21 @@ public struct SlackLive: Sendable {
             let emoji: String?
             let item: Item?
             let event_ts: String?
+            let post: SlackPost?
 
             enum CodingKeys: String, CodingKey {
                 case type, user, item, event_ts
                 case emoji = "reaction"
+            }
+
+            init(from decoder: any Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                type = try? values.decodeIfPresent(String.self, forKey: .type)
+                user = try? values.decodeIfPresent(String.self, forKey: .user)
+                emoji = try? values.decodeIfPresent(String.self, forKey: .emoji)
+                item = try? values.decodeIfPresent(Item.self, forKey: .item)
+                event_ts = try? values.decodeIfPresent(String.self, forKey: .event_ts)
+                post = type == "message" ? try? SlackPost(from: decoder) : nil
             }
 
             var reaction: SlackReaction? {

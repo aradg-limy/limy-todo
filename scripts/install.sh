@@ -96,7 +96,7 @@ done
 exists="$("$pg/psql" -h "$home/run" -d postgres -Atc "select 1 from pg_database where datname = 'todobar'")"
 if [ "$exists" = 1 ]; then
   dump="$home/backups/todobar-$(date +%Y%m%d-%H%M%S).dump"
-  (umask 077; "$pg/pg_dump" -h "$home/run" -Fc -f "$dump.part" todobar)
+  (umask 077; "$pg/pg_dump" -h "$home/run" -Fc --exclude-table-data=slack_checks -f "$dump.part" todobar)
   mv "$dump.part" "$dump"
   ls -1t "$home/backups/"todobar-*.dump | tail -n +31 | while IFS= read -r old; do rm -f "$old"; done
 else

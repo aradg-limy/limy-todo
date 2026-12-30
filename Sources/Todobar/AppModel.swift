@@ -5,7 +5,7 @@ import TodoCore
 
 @Observable
 final class AppModel {
-    enum Screen { case today, removed, settings }
+    enum Screen { case today, removed, settings, requests }
     enum Connection: Equatable {
         case starting, ready
         case unavailable(String)
@@ -49,11 +49,13 @@ final class AppModel {
     init(
         store: TodoStore, vault: Vault = Vault(),
         transport: @escaping LinearClient.Transport = LinearClient.network,
-        openSocket: @escaping SlackConnector.OpenSocket = { SlackWebSocket($0) }
+        openSocket: @escaping SlackConnector.OpenSocket = { SlackWebSocket($0) },
+        detector: any RequestDetector = NoDetector()
     ) {
         self.store = store
         self.slack = SlackConnector(
-            store: store, vault: vault, transport: transport, openSocket: openSocket)
+            store: store, vault: vault, transport: transport, openSocket: openSocket,
+            detector: detector)
         self.linear = LinearConnector(store: store, vault: vault, transport: transport)
         self.calendar = CalendarConnector(store: store)
         linear.onChange = { [weak self] in self?.start() }
@@ -62,6 +64,12 @@ final class AppModel {
         slack.onChange = { [weak self] in self?.start() }
         slack.onTrouble = { [weak self] in self?.calendar.notifier.trouble("Slack", $0) }
         slack.onRefusal = { [weak self] in self?.refused($0) }
+        slack.finder.onChange = { [weak self] in self?.start() }
+        slack.finder.onNew = { [weak self] in self?.calendar.notifier.asked($0) }
+        slack.finder.onTrouble = { [weak self] in self?.calendar.notifier.trouble("Finding requests", $0) }
+        calendar.notifier.onAsk = { [weak self] id, isDone in
+            self?.perform { _ = isDone ? try await $0.complete(id) : try await $0.remove(id) }
+        }
         calendar.onChange = { [weak self] in self?.start() }
     }
 

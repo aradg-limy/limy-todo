@@ -182,26 +182,9 @@ public struct SlackSync: Sendable {
         return names
     }
 
-    private func name(of person: String) async throws -> String {
-        try await cached(person, otherwise: "someone") { try await client.personName(person) }
-    }
-
-    private func place(_ channel: String) async throws -> String {
-        try await cached(channel, otherwise: "a channel") { try await client.placeName(channel) }
-    }
-
-    private func cached(
-        _ id: String, otherwise: String, _ load: () async throws -> String
-    ) async throws -> String {
-        if let known = try await store.slackName(id) { return known }
-        do {
-            let name = try await load()
-            try await store.setSlackName(id, name)
-            return name
-        } catch SlackError.failed {
-            return otherwise
-        }
-    }
+    private var people: SlackPeople { SlackPeople(client: client, store: store) }
+    private func name(of person: String) async throws -> String { try await people.name(of: person) }
+    private func place(_ channel: String) async throws -> String { try await people.place(channel) }
 }
 
 struct SlackDetails: Sendable, Equatable {
