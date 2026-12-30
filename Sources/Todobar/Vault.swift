@@ -10,10 +10,11 @@ final class Vault {
     private var loading: Task<Secrets, any Error>?
     private var last: Task<Void, Never>?
 
-    init(
-        read: @escaping Load = { try await Keychain.load() },
-        write: @escaping Save = { try await Keychain.save($0) }
-    ) {
+    static func keychain() -> Vault {
+        Vault(read: { try await Keychain.load() }, write: { try await Keychain.save($0) })
+    }
+
+    init(read: @escaping Load, write: @escaping Save) {
         self.read = read
         self.write = write
     }

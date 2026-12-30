@@ -44,7 +44,7 @@ public struct AskAnswer: Sendable, Equatable, Decodable {
 }
 
 public enum DetectorError: Error, Equatable {
-    case notInstalled, loggedOut, usageLimit, dailyLimit, unreachable, unreadable
+    case notInstalled, loggedOut, usageLimit, dailyLimit, unreachable, unreadable, broken
 }
 
 public protocol RequestDetector: Sendable {
@@ -163,19 +163,40 @@ enum ClaudeProcess {
                         try? stdin.fileHandleForWriting.write(contentsOf: input)
                         try? stdin.fileHandleForWriting.close()
                     }
-                    let output = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
+                    let output = Output()
+                    let ended = DispatchSemaphore(value: 0)
+                    DispatchQueue.global(qos: .utility).async {
+                        var buffer = [UInt8](repeating: 0, count: 65536)
+                        while true {
+                            let count = read(stdout.fileHandleForReading.fileDescriptor, &buffer, buffer.count)
+                            if count < 0, errno == EINTR { continue }
+                            guard count > 0 else { break }
+                            output.add(Data(buffer[..<count]))
+                        }
+                        ended.signal()
+                    }
                     process.waitUntilExit()
                     timer.cancel()
+                    _ = ended.wait(timeout: .now() + 2)
+                    let data = output.all
                     if running.wasStopped {
                         continuation.resume(throwing: DetectorError.unreachable)
+                    } else if process.terminationStatus != 0, data.first != UInt8(ascii: "{") {
+                        continuation.resume(throwing: DetectorError.broken)
                     } else {
-                        continuation.resume(returning: output)
+                        continuation.resume(returning: data)
                     }
                 }
             }
         } onCancel: {
             running.stop()
         }
+    }
+
+    private final class Output: Sendable {
+        private let data = Mutex(Data())
+        var all: Data { data.withLock { $0 } }
+        func add(_ part: Data) { data.withLock { $0 += part } }
     }
 
     private final class Running: Sendable {

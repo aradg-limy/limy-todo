@@ -119,7 +119,8 @@ struct PanelView: View {
             Button("Removed (\(model.removed.count))") { model.screen = .removed }
                 .buttonStyle(.plain)
             if model.slack.isConnected, model.slack.finder.isOn {
-                Button("Skipped (\(model.slack.finder.skipped.count))") { model.screen = .requests }
+                Button(model.slack.finder.failed.isEmpty ? "Skipped (\(model.slack.finder.skipped.count))"
+                    : "Couldn't check (\(model.slack.finder.failed.count))") { model.screen = .requests }
                     .buttonStyle(.plain)
                     .padding(.leading, 8)
             }

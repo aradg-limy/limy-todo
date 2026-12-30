@@ -245,10 +245,14 @@ struct TodoRow: View {
                 HStack(spacing: 6) {
                     ChipButton(title: "Open in Slack") { Links.slack(link) }
                     if todo.message?.isAsk == true {
-                        ChipButton(title: "Ignore conversation") {
-                            Task { await model.slack.finder.mute(todo.id) }
+                        if todo.message?.isIgnored == true {
+                            Text("Conversation ignored").font(.system(size: 13)).foregroundStyle(Theme.soft)
+                        } else {
+                            ChipButton(title: "Ignore conversation") {
+                                Task { await model.slack.finder.mute(todo.id) }
+                            }
+                            .help("Stop looking for requests in this conversation.")
                         }
-                        .help("Stop looking for requests in this conversation.")
                     }
                 }
             }

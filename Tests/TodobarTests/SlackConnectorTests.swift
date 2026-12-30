@@ -28,6 +28,7 @@ final class LiveSlack: Sendable {
     let loginDelay = Mutex(Duration.zero)
     let marks = Mutex<[String: String]>([:])
     let directs = Mutex<[String]>([])
+    let limits = Mutex<Set<String>>([])
 
     var transport: LinearClient.Transport {
         { [self] request in
@@ -36,6 +37,10 @@ final class LiveSlack: Sendable {
             if isOffline.withLock({ $0 }) { throw URLError(.notConnectedToInternet) }
             if method == "auth.test" { try await Task.sleep(for: loginDelay.withLock { $0 }) }
             if method == "reactions.get" { try await Task.sleep(for: messageDelay.withLock { $0 }) }
+            if limits.withLock({ $0.remove(method) }) != nil {
+                return (Data(#"{"ok":false,"error":"ratelimited"}"#.utf8), HTTPURLResponse(
+                    url: request.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "2"])!)
+            }
             let marked = marks.withLock { $0 }
             func message(_ ts: String) -> [String: Any] {
                 [
@@ -152,7 +157,7 @@ extension AppModelTests {
     @Test func theReviewLeadsToTodosAndThenToAutomaticOnes() async throws {
         let slack = LiveSlack()
         slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
-        try await with(slack.transport, slack.open, Vault(), YesDetector()) { model, store in
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector()) { model, store in
             model.slack.begin(Self.tokens)
             #expect(await eventually { model.slack.isLive && model.slack.state == .working })
             #expect(slack.count("search.messages") == 0)
@@ -174,10 +179,57 @@ extension AppModelTests {
         }
     }
 
+    @Test func disconnectingClearsTheReview() async throws {
+        let slack = LiveSlack()
+        slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector()) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive })
+            await model.slack.finder.startTrial()
+            #expect(await eventually { model.slack.finder.toReview.count == 1 })
+            model.screen = .requests
+            model.panelClosed()
+            #expect(model.screen == .requests)
+            await model.slack.disconnect()
+            #expect(model.slack.finder.found == FoundRequests())
+            model.panelClosed()
+            #expect(model.screen == .today)
+        }
+    }
+
+    @Test func unreadableAnswersAreReported() async throws {
+        let slack = LiveSlack()
+        let start = Date.now.timeIntervalSince1970
+        slack.directs.withLock { $0 = [3, 2, 1].map { String(format: "%.6f", start - $0 * 20000) } }
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector(problem: .unreadable)) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive })
+            await model.slack.finder.startTrial()
+            #expect(await eventually { model.slack.finder.problem == "Claude's answers can't be read" })
+            await model.slack.stop()
+        }
+    }
+
+    @Test func aLimitedScanContinues() async throws {
+        let slack = LiveSlack()
+        slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
+        slack.limits.withLock { $0 = ["search.messages"] }
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector()) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive })
+            let finder = model.slack.finder
+            await finder.startTrial()
+            #expect(await eventually { finder.summary == "Slack asked us to wait" })
+            #expect(await eventually { finder.toReview.count == 1 })
+            #expect(finder.summary == "1 to review")
+            await model.slack.stop()
+        }
+    }
+
     @Test func aLoggedOutClaudeIsShown() async throws {
         let slack = LiveSlack()
         slack.directs.withLock { $0 = [String(format: "%.6f", Date.now.timeIntervalSince1970 - 3600)] }
-        try await with(slack.transport, slack.open, Vault(), YesDetector(problem: .loggedOut)) { model, _ in
+        try await with(slack.transport, slack.open, SavedSecrets(Secrets()).vault, YesDetector(problem: .loggedOut)) { model, _ in
             model.slack.finder.patience = 0
             model.slack.begin(Self.tokens)
             #expect(await eventually { model.slack.isLive })

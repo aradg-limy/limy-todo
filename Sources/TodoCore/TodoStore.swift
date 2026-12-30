@@ -95,7 +95,11 @@ public final class TodoStore: Sendable {
                 """
                 select t.id, t.source, t.title, t.status, t.snoozed_until, t.created_at, t.closed_at,
                        t.planned, to_jsonb(l)::text, c.todo_id is not null, to_jsonb(m)::text, m.starts_at,
-                       m.ends_at, to_jsonb(s)::text, d.todo_id is not null
+                       m.ends_at,
+                       (to_jsonb(s) || jsonb_build_object('is_ignored', exists (
+                         select 1 from slack_mutes u
+                         where u.channel = s.channel and u.conversation in ('', s.conversation))))::text,
+                       d.todo_id is not null
                 from todos t
                 left join linear_issues l on l.todo_id = t.id
                 left join linear_changes c on c.todo_id = t.id
@@ -375,7 +379,7 @@ private struct MeetingRow: Decodable {
 
 private struct MessageRow: Decodable {
     let author, place, permalink, todo_ref, problem, due_on: String?
-    let is_ask, has_replied: Bool
+    let is_ask, has_replied, is_ignored: Bool
 
     static func decode(_ text: String) throws -> MessageRow {
         try JSONDecoder().decode(MessageRow.self, from: Data(text.utf8))
@@ -385,6 +389,7 @@ private struct MessageRow: Decodable {
         MessageInfo(
             author: author, place: place, permalink: permalink, isSlackTodo: todo_ref != nil,
             isWaiting: isWaiting, problem: problem, isAsk: is_ask, hasReplied: has_replied,
+            isIgnored: is_ignored,
             due: due_on.flatMap(SlackText.day))
     }
 }

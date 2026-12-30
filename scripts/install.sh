@@ -98,6 +98,7 @@ if [ "$exists" = 1 ]; then
   dump="$home/backups/todobar-$(date +%Y%m%d-%H%M%S).dump"
   (umask 077; "$pg/pg_dump" -h "$home/run" -Fc --exclude-table-data=slack_checks -f "$dump.part" todobar)
   mv "$dump.part" "$dump"
+  find "$home/backups" -name "todobar-*.dump" -mtime +30 -delete
   ls -1t "$home/backups/"todobar-*.dump | tail -n +31 | while IFS= read -r old; do rm -f "$old"; done
 else
   "$pg/createdb" -h "$home/run" todobar

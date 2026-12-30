@@ -22,6 +22,7 @@ struct WaitingCheck: Sendable, Decodable {
     let channel, ts, conversation: String
     let kind: AskKind
     let is_trial: Bool
+    var attempts = 0
 
     var key: SlackMessageKey { SlackMessageKey(channel: channel, ts: ts) }
     var time: Double { Double(ts) ?? 0 }
@@ -44,6 +45,16 @@ struct OpenAsk: Sendable, Decodable {
 
 struct SlackThread: Sendable, Decodable {
     let channel, conversation: String
+    let read_to: Double?
+}
+
+struct Verdict: Sendable {
+    let ts: String
+    let details: AskDetails
+    var title: String?
+    var due: String?
+    var confidence: AskAnswer.Confidence?
+    var followUp: OpenAsk?
 }
 
 public struct SlackWatch: Sendable, Equatable, Decodable {
@@ -51,6 +62,7 @@ public struct SlackWatch: Sendable, Equatable, Decodable {
     public var trial_from: Double?
     public var trial_loaded_at: Double?
     public var caught_up_to: Double?
+    public var watching_since: Double?
 
     public init() {}
 
@@ -118,6 +130,7 @@ extension TodoStore {
             """
             select jsonb_build_object(
               'is_on', is_on, 'trial_from', trial_from, 'caught_up_to', caught_up_to,
+              'watching_since', watching_since,
               'trial_loaded_at', extract(epoch from trial_loaded_at))::text
             from slack_watch
             """
@@ -128,16 +141,20 @@ extension TodoStore {
         let at = now.timeIntervalSince1970
         try await perform([
             """
-            insert into slack_watch (is_on, caught_up_to) values (\(isOn), \(at))
+            insert into slack_watch (is_on, caught_up_to, watching_since)
+            values (\(isOn), case when \(isOn) then \(at) end, case when \(isOn) then \(at) end)
             on conflict (id) do update
             set is_on = excluded.is_on,
-                caught_up_to = case when excluded.is_on and not slack_watch.is_on
-                  then case when slack_watch.caught_up_to is null
-                    then coalesce(extract(epoch from slack_watch.trial_loaded_at)::double precision, \(at))
-                    else \(at) end
-                  else slack_watch.caught_up_to end
+                caught_up_to = case when not excluded.is_on or slack_watch.is_on then slack_watch.caught_up_to
+                  when slack_watch.caught_up_to is null and slack_watch.trial_loaded_at is not null
+                  then extract(epoch from slack_watch.trial_loaded_at)::double precision
+                  else \(at) end,
+                watching_since = case when not excluded.is_on or slack_watch.is_on then slack_watch.watching_since
+                  when slack_watch.caught_up_to is null and slack_watch.trial_loaded_at is not null
+                  then extract(epoch from slack_watch.trial_loaded_at)::double precision - 900
+                  else \(at) end
             """,
-            "delete from slack_checks where state = 'waiting' and not is_trial and not \(isOn)",
+            "delete from slack_checks where state in ('waiting', 'failed') and not is_trial and not \(isOn)",
         ])
     }
 
@@ -173,10 +190,15 @@ extension TodoStore {
             """)
     }
 
+    func uncountCall() async throws {
+        try await run("update slack_watch set calls = greatest(calls - 1, 0)")
+    }
+
     func queue(_ candidates: [AskCandidate], isTrial: Bool, now: Date) async throws {
         guard !candidates.isEmpty else { return }
         let json = String(decoding: try JSONEncoder().encode(candidates), as: UTF8.self)
         try await perform([
+            "select 1 from slack_watch for share",
             """
             insert into slack_threads (channel, conversation, last_at)
             select channel, conversation, max(ts::double precision)
@@ -188,16 +210,18 @@ extension TodoStore {
             set last_at = greatest(slack_threads.last_at, excluded.last_at)
             """,
             """
-            insert into slack_checks (channel, ts, conversation, kind, is_trial, found_at)
-            select distinct on (channel, ts) channel, ts, conversation, kind, \(isTrial), \(now)
+            insert into slack_checks (channel, ts, conversation, kind, is_trial, found_at, asked_at)
+            select distinct on (x.channel, x.ts) x.channel, x.ts, x.conversation, x.kind, \(isTrial), \(now),
+                   x.ts::double precision
             from jsonb_to_recordset(\(json)::text::jsonb) as x(
               channel text, ts text, conversation text, kind text)
-            where not exists (
+            where (\(isTrial) or exists (select 1 from slack_watch where is_on))
+              and not exists (
                 select 1 from slack_mutes m
                 where m.channel = x.channel and m.conversation in ('', x.conversation))
               and not exists (
                 select 1 from slack_items i where i.channel = x.channel and i.ts = x.ts)
-            order by channel, ts, kind
+            order by x.channel, x.ts, x.kind
             on conflict (channel, ts) do nothing
             """,
         ])
@@ -222,14 +246,14 @@ extension TodoStore {
             from jsonb_to_recordset(\(json)::text::jsonb) as x(
               channel text, conversation text, at double precision)
             where i.is_ask and not i.has_replied and i.channel = x.channel
-              and i.conversation = x.conversation and i.ts::double precision < x.at
+              and x.conversation in (i.conversation, i.ts) and i.asked_at < x.at
             """,
             """
             update slack_checks c set has_replied = true
             from jsonb_to_recordset(\(json)::text::jsonb) as x(
               channel text, conversation text, at double precision)
-            where c.state = 'ask' and not c.has_replied and c.channel = x.channel
-              and c.conversation = x.conversation and c.ts::double precision < x.at
+            where c.state in ('ask', 'waiting') and not c.has_replied and c.channel = x.channel
+              and x.conversation in (c.conversation, c.ts) and c.asked_at < x.at
             """,
         ])
     }
@@ -239,21 +263,34 @@ extension TodoStore {
             "select 1 from slack_threads where channel = \(channel) and conversation = \(thread)")
     }
 
-    func myThreads(since: Double) async throws -> [SlackThread] {
+    func unreadThreads(before start: Double) async throws -> [SlackThread] {
         try await decoded(
             """
-            select jsonb_build_object('channel', channel, 'conversation', conversation)::text
-            from slack_threads where last_at >= \(since)
-            order by last_at desc limit 40
+            select jsonb_build_object(
+              'channel', channel, 'conversation', conversation, 'read_to', read_to)::text
+            from slack_threads
+            where (tried_at is null or tried_at < \(start))
+              and (read_to is null or last_at > \(start - 7 * 86400) or read_to < \(start - 86400))
+            order by last_at desc
+            """)
+    }
+
+    func markThread(_ thread: SlackThread, triedAt start: Double, readTo: Double) async throws {
+        try await run(
+            """
+            update slack_threads
+            set tried_at = \(start), read_to = \(readTo)
+            where channel = \(thread.channel) and conversation = \(thread.conversation)
             """)
     }
 
     func waitingChecks(now: Date) async throws -> [WaitingCheck] {
         try await decoded(
             """
-            with due as (
-              select channel, conversation, is_trial from slack_checks
-              where state = 'waiting' and (check_after is null or check_after <= \(now))
+            with ready as (
+              select * from slack_waiting where check_after is null or check_after <= \(now)
+            ), due as (
+              select channel, conversation, is_trial from ready
               group by channel, conversation, is_trial
               having is_trial or max(found_at) <= \(now.addingTimeInterval(-90))
                 or min(found_at) <= \(now.addingTimeInterval(-300))
@@ -261,9 +298,8 @@ extension TodoStore {
             )
             select jsonb_build_object(
               'channel', c.channel, 'ts', c.ts, 'conversation', c.conversation, 'kind', c.kind,
-              'is_trial', c.is_trial)::text
-            from slack_checks c join due d using (channel, conversation, is_trial)
-            where c.state = 'waiting' and (c.check_after is null or c.check_after <= \(now))
+              'is_trial', c.is_trial, 'attempts', c.attempts)::text
+            from ready c join due d using (channel, conversation, is_trial)
             order by c.ts::double precision limit 60
             """)
     }
@@ -272,12 +308,13 @@ extension TodoStore {
         try await strings(
             """
             select extract(epoch from min(at))::text from (
-              select greatest(
-                case when is_trial then min(found_at)
-                  else least(max(found_at) + interval '90 seconds', min(found_at) + interval '300 seconds') end,
-                min(coalesce(check_after, found_at))) as at
-              from slack_checks where state = 'waiting'
-              group by channel, conversation, is_trial, check_after) x
+              select case when is_trial then min(found_at)
+                else least(max(found_at) + interval '90 seconds', min(found_at) + interval '300 seconds')
+                end as at
+              from slack_waiting where check_after is null or check_after <= \(now)
+              group by channel, conversation, is_trial
+              union all
+              select check_after from slack_waiting where check_after > \(now)) x
             having count(*) > 0
             """
         ).first.flatMap(Double.init).map(Date.init(timeIntervalSince1970:))
@@ -288,47 +325,75 @@ extension TodoStore {
         let json = String(decoding: try JSONEncoder().encode(keys), as: UTF8.self)
         try await run(
             """
-            update slack_checks c set state = 'gone', snippet = null, title = null
+            update slack_checks c set state = 'gone'
             from jsonb_to_recordset(\(json)::text::jsonb) as x(channel text, ts text)
             where c.channel = x.channel and c.ts = x.ts and c.state = 'waiting'
             """)
     }
 
-    func retry(_ keys: [SlackMessageKey], at: Date, allowed: Int) async throws {
-        let json = String(decoding: try JSONEncoder().encode(keys), as: UTF8.self)
-        try await run(
+    func postpone(_ keys: [SlackMessageKey], until: Date) async throws {
+        try await perform(keys.map {
             """
-            update slack_checks c
-            set attempts = c.attempts + 1, check_after = \(at),
-                state = case when c.attempts + 1 >= \(allowed) then 'failed' else 'waiting' end,
-                checked_at = \(at)
-            from jsonb_to_recordset(\(json)::text::jsonb) as x(channel text, ts text)
-            where c.channel = x.channel and c.ts = x.ts and c.state = 'waiting'
-            """)
-    }
-
-    func describe(_ channel: String, _ details: [String: AskDetails]) async throws {
-        try await perform(details.map { ts, found in
-            """
-            update slack_checks
-            set author = \(found.author), place = \(found.place), snippet = \(found.snippet),
-                permalink = \(found.permalink), has_replied = \(found.hasReplied)
-            where channel = \(channel) and ts = \(ts) and state = 'waiting'
+            update slack_checks set check_after = \(until)
+            where channel = \($0.channel) and ts = \($0.ts) and state = 'waiting'
             """
         })
     }
 
-    func settle(
-        _ key: SlackMessageKey, as state: String, title: String?, due: String?,
-        confidence: AskAnswer.Confidence?, now: Date
+    func retry(
+        _ keys: [SlackMessageKey], at: Date, allowed: Int, details: [String: AskDetails] = [:]
     ) async throws {
-        try await run(
-            """
+        try await perform(keys.map { key in
+            let found = details[key.ts]
+            return """
             update slack_checks
-            set state = \(state), title = \(title), due_on = \(due)::text::date,
-                confidence = \(confidence?.rawValue), checked_at = \(now)
+            set attempts = attempts + 1, check_after = \(at), checked_at = \(at),
+                state = case when attempts + 1 >= \(allowed) then 'failed' else 'waiting' end,
+                author = case when attempts + 1 >= \(allowed) then \(found?.author)::text end,
+                place = case when attempts + 1 >= \(allowed) then \(found?.place)::text end,
+                snippet = case when attempts + 1 >= \(allowed) then \(found?.snippet)::text end,
+                permalink = case when attempts + 1 >= \(allowed) then \(found?.permalink)::text end
             where channel = \(key.channel) and ts = \(key.ts) and state = 'waiting'
-            """)
+            """
+        })
+    }
+
+    func settle(_ channel: String, _ verdicts: [Verdict], now: Date) async throws {
+        try await perform(verdicts.map { verdict in
+            let state = verdict.title == nil ? "skip" : verdict.followUp == nil ? "ask" : "followup"
+            let time = Double(verdict.ts) ?? 0
+            return """
+            with replied as (
+              select has_replied or \(verdict.details.hasReplied) as is_so from slack_checks
+              where channel = \(channel) and ts = \(verdict.ts) and state = 'waiting'
+            ), chased as (
+              update slack_items i
+              set due_on = coalesce(\(verdict.due)::text::date, i.due_on), has_replied = r.is_so,
+                  asked_at = greatest(i.asked_at, \(time))
+              from todos t, replied r
+              where t.id = i.todo_id and i.todo_id = \(verdict.followUp?.todo)::uuid
+                and t.status in ('open', 'snoozed')
+              returning 1
+            ), chased_check as (
+              update slack_checks c
+              set due_on = coalesce(\(verdict.due)::text::date, c.due_on), has_replied = r.is_so,
+                  asked_at = greatest(c.asked_at, \(time))
+              from replied r
+              where \(verdict.followUp != nil && verdict.followUp?.todo == nil) and c.channel = \(channel)
+                and c.ts = \(verdict.followUp?.ts)::text and c.ts <> \(verdict.ts) and c.state = 'ask'
+              returning 1
+            )
+            update slack_checks
+            set state = case when \(state) = 'followup' and not exists (select 1 from chased)
+                  and not exists (select 1 from chased_check) then 'ask' else \(state) end,
+                title = \(verdict.title), due_on = \(verdict.due)::text::date,
+                confidence = \(verdict.confidence?.rawValue), checked_at = \(now),
+                author = \(verdict.details.author), place = \(verdict.details.place),
+                snippet = \(verdict.details.snippet), permalink = \(verdict.details.permalink),
+                has_replied = has_replied or \(verdict.details.hasReplied)
+            where channel = \(channel) and ts = \(verdict.ts) and state = 'waiting'
+            """
+        })
     }
 
     func openAsks(_ channel: String) async throws -> [OpenAsk] {
@@ -337,6 +402,10 @@ extension TodoStore {
             select jsonb_build_object('todo', t.id, 'ts', i.ts, 'channel', i.channel, 'title', t.title)::text
             from slack_items i join todos t on t.id = i.todo_id
             where i.channel = \(channel) and t.status in ('open', 'snoozed') and i.in_scope
+              and (i.is_ask or i.channel like 'D%')
+              and not exists (
+                select 1 from slack_mutes m
+                where m.channel = i.channel and m.conversation in ('', i.conversation))
             union all
             select jsonb_build_object('ts', ts, 'channel', channel, 'title', title)::text
             from slack_checks where channel = \(channel) and state = 'ask'
@@ -344,26 +413,8 @@ extension TodoStore {
             """)
     }
 
-    func chase(_ ask: OpenAsk, due: String?) async throws {
-        if let todo = ask.todo {
-            try await run(
-                """
-                update slack_items
-                set due_on = coalesce(\(due)::text::date, due_on), has_replied = false
-                where todo_id = \(todo) and is_ask
-                """)
-        } else {
-            try await run(
-                """
-                update slack_checks
-                set due_on = coalesce(\(due)::text::date, due_on), has_replied = false
-                where channel = \(ask.channel) and ts = \(ask.ts) and state = 'ask'
-                """)
-        }
-    }
-
-    func accept(_ key: SlackMessageKey, now: Date) async throws -> UUID? {
-        try await add(key, as: "added", from: ["ask"], now: now)
+    public func acceptNew(now: Date = .now) async throws -> [NewAsk] {
+        try await add(nil, as: "added", from: ["ask"], now: now)
     }
 
     public func answer(_ request: FoundRequest, isRequest: Bool, now: Date = .now) async throws {
@@ -376,20 +427,27 @@ extension TodoStore {
                 """)
             return
         }
-        if try await add(key, as: "yes", from: ["ask", "no"], now: now) == nil {
+        if try await add(key, as: "yes", from: ["ask", "no"], now: now).isEmpty {
             _ = try await add(key, as: "missed", from: ["skip", "followup", "failed"], now: now)
         }
     }
 
     private func add(
-        _ key: SlackMessageKey, as state: String, from states: [String], now: Date
-    ) async throws -> UUID? {
-        try await strings(
+        _ key: SlackMessageKey?, as state: String, from states: [String], now: Date
+    ) async throws -> [NewAsk] {
+        struct Row: Decodable {
+            let id: UUID
+            let title: String
+            let author: String?
+            let is_urgent: Bool
+        }
+        let rows: [Row] = try await decoded(
             """
             with picked as (
               update slack_checks set state = \(state)
-              where channel = \(key.channel) and ts = \(key.ts) and state = any(\(states))
-                and coalesce(title, snippet) is not null
+              where state = any(\(states)) and coalesce(title, snippet) is not null
+                and case when \(key == nil) then not is_trial
+                  else channel = \(key?.channel)::text and ts = \(key?.ts)::text end
               returning *
             ), fresh as materialized (
               select gen_random_uuid() as id, p.* from picked p
@@ -400,13 +458,18 @@ extension TodoStore {
               select id, 'slack', coalesce(title, snippet), \(now) from fresh
             ), described as (
               insert into slack_items (
-                todo_id, channel, ts, author, place, permalink, is_ask, conversation, due_on, has_replied)
-              select id, channel, ts, author, place, permalink, true, conversation, due_on, has_replied
+                todo_id, channel, ts, author, place, permalink, is_ask, kind, conversation, due_on,
+                has_replied, asked_at)
+              select id, channel, ts, author, place, permalink, true, kind, conversation, due_on,
+                     has_replied, asked_at
               from fresh
             )
-            select id::text from fresh
-            """
-        ).first.flatMap(UUID.init)
+            select jsonb_build_object(
+              'id', id, 'title', coalesce(title, snippet), 'author', author,
+              'is_urgent', coalesce(confidence, '') = 'high' and not has_replied)::text
+            from fresh order by ts::double precision
+            """)
+        return rows.map { NewAsk(todo: $0.id, title: $0.title, author: $0.author, isUrgent: $0.is_urgent) }
     }
 
     public func checkFailedAgain() async throws {
@@ -418,17 +481,17 @@ extension TodoStore {
         try await perform([
             """
             insert into slack_mutes (channel, conversation, name)
-            select i.channel, case when c.kind in ('dm', 'group') then '' else i.conversation end,
-                   case when c.kind = 'dm' then coalesce(i.author, 'someone')
-                     when c.kind = 'group' then 'Group with ' || coalesce(i.author, 'someone')
-                     else 'Thread in ' || coalesce(i.place, 'a channel') end
-            from slack_items i join slack_checks c on c.channel = i.channel and c.ts = i.ts
-            where i.todo_id = \(todo) and i.is_ask
+            select channel, case when kind in ('dm', 'group') then '' else conversation end,
+                   case when kind = 'dm' then coalesce(author, 'someone')
+                     when kind = 'group' then 'Group with ' || coalesce(author, 'someone')
+                     else 'Thread in ' || coalesce(place, 'a channel') end
+            from slack_items where todo_id = \(todo) and is_ask
             on conflict do nothing
             """,
             """
             delete from slack_checks c using slack_mutes m
-            where c.state = 'waiting' and m.channel = c.channel and m.conversation in ('', c.conversation)
+            where c.state in ('waiting', 'failed') and m.channel = c.channel
+              and m.conversation in ('', c.conversation)
             """,
         ])
     }
@@ -452,8 +515,9 @@ extension TodoStore {
               'author', author, 'place', place, 'permalink', permalink, 'due_on', due_on,
               'has_replied', has_replied)::text
             from slack_checks
-            where state in ('ask', 'skip', 'followup', 'failed', 'no') and snippet is not null
-            order by ts::double precision desc limit 300
+            where state in ('ask', 'failed') or (state in ('skip', 'followup', 'no') and snippet is not null)
+            order by state in ('ask', 'failed') desc, ts::double precision desc
+            limit 300 + (select count(*) from slack_checks where state in ('ask', 'failed'))
             """)
         found.mutes = try await decoded(
             """
@@ -463,7 +527,7 @@ extension TodoStore {
         if let counts: Counts = try await decoded(
             """
             select jsonb_build_object(
-              'waiting', count(*) filter (where state = 'waiting'),
+              'waiting', (select count(*) from slack_waiting),
               'yes', count(*) filter (where is_trial and state = 'yes'),
               'no', count(*) filter (where is_trial and state = 'no'),
               'missed', count(*) filter (where is_trial and state = 'missed'))::text
@@ -486,7 +550,7 @@ extension TodoStore {
             update slack_checks set snippet = null, title = null, author = null, permalink = null
             where snippet is not null and state <> 'waiting' and state <> 'ask' and checked_at < \(week)
             """,
-            "delete from slack_checks where found_at < \(month)",
+            "delete from slack_checks where found_at < \(month) and state not in ('waiting', 'ask')",
             "delete from slack_threads where last_at < \(month.timeIntervalSince1970)",
             """
             delete from todos t using slack_items i

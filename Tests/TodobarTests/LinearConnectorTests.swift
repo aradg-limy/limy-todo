@@ -15,7 +15,7 @@ import TodoCore
 
     @Test func onlyPlannedIssuesCountInTheBadge() {
         let store = TodoStore(socketPath: "/nonexistent", database: "none")
-        let model = AppModel(store: store)
+        let model = AppModel(store: store, vault: SavedSecrets(Secrets()).vault)
         model.show(Snapshot(todos: [
             todo(planned: true, type: "started"), todo(planned: false, type: "started"),
             todo(planned: false, type: "backlog"),
@@ -28,7 +28,7 @@ import TodoCore
 
     @Test func startsDisconnectedWithoutAskingForAttention() {
         let linear = LinearConnector(
-            store: TodoStore(socketPath: "/nonexistent", database: "none"), vault: Vault())
+            store: TodoStore(socketPath: "/nonexistent", database: "none"), vault: SavedSecrets(Secrets()).vault)
         #expect(linear.isConnected == false)
         #expect(linear.needsAttention == false)
     }

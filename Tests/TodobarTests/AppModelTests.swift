@@ -29,7 +29,7 @@ import TodoCore
     func with(
         _ transport: @escaping LinearClient.Transport = LinearClient.network,
         _ openSocket: @escaping SlackConnector.OpenSocket = { SlackWebSocket($0) },
-        _ vault: Vault = Vault(),
+        _ vault: Vault = SavedSecrets(Secrets()).vault,
         _ detector: any RequestDetector = NoDetector(),
         _ body: (AppModel, String) async throws -> Void
     ) async throws {

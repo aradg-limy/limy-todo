@@ -47,7 +47,7 @@ final class AppModel {
     @ObservationIgnored private var adding: (title: String, id: UUID)?
 
     init(
-        store: TodoStore, vault: Vault = Vault(),
+        store: TodoStore, vault: Vault,
         transport: @escaping LinearClient.Transport = LinearClient.network,
         openSocket: @escaping SlackConnector.OpenSocket = { SlackWebSocket($0) },
         detector: any RequestDetector = NoDetector()
@@ -276,7 +276,7 @@ final class AppModel {
     }
 
     func panelClosed() {
-        screen = .today
+        if screen != .requests || slack.finder.toReview.isEmpty { screen = .today }
         search = nil
         actionError = nil
         refusals = []

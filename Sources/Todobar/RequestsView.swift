@@ -7,19 +7,24 @@ struct RequestsView: View {
     private var finder: RequestFinder { model.slack.finder }
     private var isReviewed: Bool {
         finder.found.watch.trial_loaded_at != nil && finder.toReview.isEmpty && finder.found.waiting == 0
+            && finder.failed.isEmpty
+    }
+    private var isRecent: Bool {
+        Date.now.timeIntervalSince1970 - (finder.found.watch.trial_loaded_at ?? 0) < 14 * 86400
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if finder.found.watch.isLoadingTrial || finder.found.waiting > 0 || finder.problem != nil {
-                note(finder.summary)
-            }
+            if let text = finder.saveProblem { note(text) }
+            if let text = finder.progress { note(text) }
             if !finder.toReview.isEmpty {
                 heading("Is this something you need to do?", count: finder.toReview.count)
                 ForEach(finder.toReview) { RequestRow(model: model, request: $0) }
+            } else if finder.isOn {
+                if finder.failed.isEmpty { note("New requests are added to your list on their own.") }
             } else if isReviewed {
                 verdict
-            } else if !finder.found.watch.hasTrial, !finder.isOn {
+            } else if !finder.found.watch.hasTrial {
                 note("Requests people send you on Slack will show up here.")
             }
             if !finder.failed.isEmpty {
@@ -41,16 +46,16 @@ struct RequestsView: View {
         let found = finder.found
         let total = found.trialYes + found.trialNo
         VStack(alignment: .leading, spacing: 10) {
-            Text(total == 0 ? "No requests were found in the last 3 days."
+            if isRecent {
+                Text(total == 0 ? "No requests were found in the last 3 days."
                 : "You kept \(found.trialYes) of \(total)."
                     + (found.trialMissed > 0 ? " You added \(found.trialMissed) that were missed." : ""))
                 .font(.system(size: 15, weight: .medium))
-            if !finder.isOn {
-                Text("Look through the list below for anything that was missed. If the results are good, new requests can go straight to your list.")
-                    .foregroundStyle(Theme.soft)
-                    .fixedSize(horizontal: false, vertical: true)
-                ChipButton(title: "Add new requests automatically") { Task { await finder.setOn(true) } }
             }
+            Text("Look through the list below for anything that was missed. If the results are good, new requests can go straight to your list.")
+                .foregroundStyle(Theme.soft)
+                .fixedSize(horizontal: false, vertical: true)
+            ChipButton(title: "Add new requests automatically") { Task { await finder.setOn(true) } }
         }
         .padding(10)
     }
@@ -93,7 +98,7 @@ struct RequestRow: View {
                 if isAsked {
                     ChipButton(title: "Yes, add it") { answer(true) }
                     ChipButton(title: "No") { answer(false) }
-                } else {
+                } else if request.snippet != nil {
                     ChipButton(title: "Add") { answer(true) }
                 }
                 if let link = request.permalink {
@@ -102,6 +107,7 @@ struct RequestRow: View {
             }
             .padding(.top, 4)
         }
+        .id(request.id)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
@@ -109,6 +115,7 @@ struct RequestRow: View {
 
     private var origin: String {
         var parts = [request.author, request.place].compactMap { $0 }
+        if parts.isEmpty { parts.append("Slack") }
         parts.append(request.sentAt.formatted(.dateTime.weekday(.abbreviated).hour().minute()))
         if let due = Due.text(request.due) { parts.append(due) }
         if request.has_replied { parts.append("you replied") }

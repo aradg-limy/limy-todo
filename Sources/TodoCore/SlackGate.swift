@@ -65,18 +65,27 @@ enum Redactor {
             .replacing(
                 /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/, with: "[hidden]")
             .replacing(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/, with: "[hidden]")
+            .replacing(/\b(AKIA|ASIA)[A-Z0-9]{12,}/, with: "[hidden]")
             .replacing(
-                /\b(xox[a-z]-|xapp-|sk-|sk_live_|rk_live_|pk_live_|ghp_|gho_|ghs_|github_pat_|glpat-|lin_api_|AKIA|ASIA|AIza|npm_)[A-Za-z0-9_\-]{8,}/,
+                /\b(xox[a-z]-|xapp-|sk-|sk_live_|rk_live_|pk_live_|ghp_|gho_|ghs_|github_pat_|glpat-|lin_api_|AIza|npm_)[A-Za-z0-9_\-]{8,}/,
                 with: "[hidden]")
-            .replacing(/([a-z][a-z0-9+.\-]*:\/\/[^\s:\/@]+:)[^\s@\/]+@/.ignoresCase()) { "\($0.output.1)[hidden]@" }
+            .replacing(/\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+\/=\-]{12,}/.ignoresCase()) {
+                "\($0.output.1)\($0.output.2)[hidden]"
+            }
+            .replacing(/([a-z][a-z0-9+.\-]*:\/\/[^\s:\/@]*:)[^\s@]+@/.ignoresCase()) { "\($0.output.1)[hidden]@" }
             .replacing(
-                /\b(password|passwd|pwd|passcode|secret|token|api[ _-]?key|otp|pin|סיסמה|סיסמא|הסיסמה|הסיסמא|קוד)(\s*(?:is|=|:|היא|הוא)\s*)(\S+)/
+                /([\w\-]*(?:password|passwd|passcode|passphrase|secret|token|credential|(?:api|access|private|auth)[ _\-]?key|סיסמה|סיסמא|סיסמת)[\w\-]*|\b(?:pwd|pass|pin|otp|קוד|הקוד)\b)([\s"'*`_]*)(is\s*:|=>|is\b|are\b|=|:|היא\s*:?|הוא\s*:?)([\s"'*`_]*)([^\s"'`*,;]+)/
                     .ignoresCase()
             ) { match in
-                let isMarked = match.output.2.contains { $0 == ":" || $0 == "=" }
-                let isSecret = match.output.3.count >= 4
-                    && (isMarked || match.output.3.contains { !$0.isLetter && !".,!?".contains($0) })
-                return isSecret ? "\(match.output.1)\(match.output.2)[hidden]" : String(match.output.0)
+                let (name, sign, value) = (match.output.1.lowercased(), match.output.3, match.output.5)
+                let isMarked = sign.contains { ":=".contains($0) }
+                let isOdd = value.dropLast().contains { !$0.isLetter && !".,!?'’".contains($0) }
+                    || value.last?.isNumber == true
+                let isPassword = ["pass", "pwd", "סיסמ"].contains { name.contains($0) }
+                let isSecret = value.count >= 3
+                    && (isOdd || sign.contains("=") || isMarked && (isPassword || value.count >= 16))
+                return isSecret
+                    ? "\(match.output.1)\(match.output.2)\(sign)\(match.output.4)[hidden]" : String(match.output.0)
             }
     }
 }

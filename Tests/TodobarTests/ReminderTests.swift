@@ -20,7 +20,7 @@ import TodoCore
     }
 
     @Test func endedMeetingsAreNotLeftOver() {
-        let model = AppModel(store: TodoStore(socketPath: "/nonexistent", database: "none"))
+        let model = AppModel(store: TodoStore(socketPath: "/nonexistent", database: "none"), vault: SavedSecrets(Secrets()).vault)
         let info = MeetingInfo(
             key: "a", startsAt: .now.addingTimeInterval(-3600), endsAt: .now.addingTimeInterval(-60),
             joinURL: nil, answered: true)

@@ -221,6 +221,7 @@ enum Migrations {
               due_on date,
               confidence text,
               has_replied boolean not null default false,
+              asked_at double precision not null,
               primary key (channel, ts)
             )
             """,
@@ -230,6 +231,8 @@ enum Migrations {
               channel text not null,
               conversation text not null,
               last_at double precision not null,
+              read_to double precision,
+              tried_at double precision,
               primary key (channel, conversation)
             )
             """,
@@ -248,6 +251,7 @@ enum Migrations {
               trial_from double precision,
               trial_loaded_at timestamptz,
               caught_up_to double precision,
+              watching_since double precision,
               calls_since timestamptz,
               calls integer not null default 0
             )
@@ -255,9 +259,20 @@ enum Migrations {
             """
             alter table slack_items
               add column is_ask boolean not null default false,
+              add column kind text,
+              add column asked_at double precision,
               add column conversation text,
               add column due_on date,
               add column has_replied boolean not null default false
+            """,
+            """
+            create view slack_waiting as
+            select c.* from slack_checks c
+            where c.state = 'waiting'
+              and (c.is_trial or exists (select 1 from slack_watch where is_on))
+              and not exists (
+                select 1 from slack_mutes m
+                where m.channel = c.channel and m.conversation in ('', c.conversation))
             """,
             "delete from slack_names",
             "alter table slack_names add column is_bot boolean not null default false",

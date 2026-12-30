@@ -24,6 +24,13 @@ public enum SlackError: Error, Equatable {
         }
     }
 
+    var isAboutOneRequest: Bool {
+        switch self {
+        case .failed, .unexpectedAnswer: true
+        case .unauthorized, .rateLimited: false
+        }
+    }
+
     var isTemporary: Bool {
         guard case .failed(let problem) = self else { return false }
         return Self.outages.contains(problem)
@@ -104,8 +111,10 @@ struct SlackMessage: Sendable, Decodable {
     let parent_user_id: String?
     let bot_id: String?
     let subtype: String?
+    let reply_count: Int?
 
     var time: Double { Double(ts) ?? 0 }
+    var isRoot: Bool { thread_ts == nil || thread_ts == ts || subtype == "thread_broadcast" }
     var isFromAPerson: Bool {
         SlackGate.isWrittenByAPerson(user: user, bot: bot_id, subtype: subtype)
     }
@@ -208,21 +217,31 @@ public struct SlackClient: Sendable {
         return answer.message
     }
 
-    func history(
-        _ channel: String, after: String? = nil, until: String, limit: Int
-    ) async throws -> [SlackMessage] {
+    func history(_ channel: String, before: String, limit: Int) async throws -> [SlackMessage] {
         struct Answer: Decodable { let messages: [SlackMessage] }
         let answer: Answer = try await call(
             "conversations.history",
-            ["channel": channel, "latest": until, "limit": "\(limit)", "inclusive": after == nil ? "true" : "false"]
-                .adding("oldest", after))
+            ["channel": channel, "latest": before, "limit": "\(limit)", "inclusive": "false"])
         return answer.messages
     }
 
-    func history(
-        _ channel: String, after: String, until: Double, limit: Int
-    ) async throws -> [SlackMessage] {
-        try await history(channel, after: after, until: String(format: "%.6f", until), limit: limit)
+    func history(_ channel: String, from: String, to: Double) async throws -> [SlackMessage] {
+        struct Answer: Decodable {
+            let messages: [SlackMessage]
+            let response_metadata: Paging?
+        }
+        var found: [SlackMessage] = []
+        try await eachPage { cursor in
+            let answer: Answer = try await call(
+                "conversations.history",
+                [
+                    "channel": channel, "oldest": from, "latest": String(format: "%.6f", to),
+                    "limit": "200", "inclusive": "true",
+                ].adding("cursor", cursor))
+            found += answer.messages
+            return answer.response_metadata?.next_cursor
+        }
+        return found
     }
 
     func replies(_ channel: String, _ thread: String, since: Double) async throws -> [SlackMessage] {

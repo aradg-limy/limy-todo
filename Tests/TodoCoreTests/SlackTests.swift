@@ -25,6 +25,8 @@ final class FakeSlack: Sendable {
         var pageSize = 50
         var errors: [String: String] = [:]
         var isOffline = false
+        var mentions: Set<String> = []
+        var brokenChannels: Set<String> = []
         var badGateway: Set<String> = []
         var messageLimit: Int?
         var calls: [(method: String, values: [String: String], token: String)] = []
@@ -160,9 +162,22 @@ final class FakeSlack: Sendable {
                 ]
             ]
         case "conversations.history":
-            let found = messages { $0.channel == values["channel"] && $1.thread == nil && isInside($0) }
-            return ["messages": Array(found.reversed().prefix(Int(values["limit"] ?? "") ?? 100))]
+            let found = Array(messages {
+                $0.channel == values["channel"] && $1.thread == nil && isInside($0)
+            }.reversed()).map { item in
+                let count = state.messages.values.filter { $0.thread == item["ts"] as? String }.count
+                return item.merging(["reply_count": count]) { $1 }
+            }
+            let (skipped, limit) = (Int(values["cursor"] ?? "") ?? 0, Int(values["limit"] ?? "") ?? 100)
+            let next = skipped + limit
+            return [
+                "messages": Array(found.dropFirst(skipped).prefix(limit)),
+                "response_metadata": ["next_cursor": next < found.count ? "\(next)" : ""],
+            ]
         case "conversations.replies":
+            if state.brokenChannels.contains(values["channel"] ?? "") {
+                return ["ok": false, "error": "internal_error"]
+            }
             let thread = values["ts"] ?? ""
             let found = messages {
                 $0.channel == values["channel"] && ($0.ts == thread || ($1.thread == thread && isInside($0)))
@@ -174,7 +189,7 @@ final class FakeSlack: Sendable {
                 let isDirect = key.channel.hasPrefix("D") || key.channel.hasPrefix("G")
                 if query.hasPrefix("is:dm") { return isDirect }
                 if query.hasPrefix("from:me") { return message.user == "U1" }
-                return message.text.contains("<@U1>")
+                return message.text.contains("<@U1>") || state.mentions.contains(key.ts)
             }.sorted { $0.key.ts > $1.key.ts }.map { key, message in
                 let thread = message.thread.map { "?thread_ts=\($0)&cid=\(key.channel)" } ?? ""
                 return [

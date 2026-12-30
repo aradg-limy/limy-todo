@@ -16,7 +16,6 @@ public struct NewAsk: Sendable, Equatable {
 
 public struct AskFinder: Sendable {
     static let trialDays = 3.0
-    static let longestGap = 7 * 86400.0
     static let burstGap = 3 * 3600.0
     static let burstSize = 12
     private static let goneErrors: Set<String> = [
@@ -51,52 +50,74 @@ public struct AskFinder: Sendable {
         return true
     }
 
-    public func catchUp(from start: Double, isTrial: Bool, now: Date = .now) async throws {
-        let week = start - 7 * 86400
-        let own = try await client.search("from:me", since: isTrial ? week : start)
-        try await note(own)
-        let direct = try await client.search("is:dm", since: start)
-        let mentions = try await client.search("<@\(me)>", since: start)
-        var posts = direct + mentions
-        for thread in try await store.myThreads(since: week) {
+    public func search(from start: Double, isTrial: Bool, now: Date = .now) async throws {
+        let week = min(start, now.timeIntervalSince1970 - 7 * 86400)
+        try await note(try await client.search("from:me", since: week))
+        let posts = try await client.search("is:dm", since: start)
+            + client.search("<@\(me)>", since: start)
+        try await note(posts.filter { $0.user == me })
+        try await queue(posts, isMine: false, isTrial: isTrial, now: now)
+    }
+
+    public func readThreads(
+        from start: Double, notBefore floor: Double, pass: Double, isTrial: Bool, now: Date = .now
+    ) async throws {
+        var failures = 0
+        for thread in try await store.unreadThreads(before: pass) {
             try Task.checkCancellation()
+            let since = thread.read_to.map { max(floor, $0 - 60) } ?? start
             do {
-                posts += try await client.replies(thread.channel, thread.conversation, since: start)
-                    .filter { Double($0.ts) ?? 0 >= start }
+                let posts = try await client.replies(thread.channel, thread.conversation, since: since)
+                    .filter { $0.time >= since }
                     .map { $0.post(in: thread.channel, thread: thread.conversation) }
-            } catch SlackError.failed(let problem) where Self.goneErrors.contains(problem) {
-                continue
+                try await note(posts.filter { $0.user == me })
+                try await queue(posts, isMine: true, isTrial: isTrial, now: now)
+                try await store.markThread(thread, triedAt: pass, readTo: pass)
+                failures = 0
+            } catch let error as SlackError where error.isAboutOneRequest {
+                failures += error.isTemporary || error == .unexpectedAnswer ? 1 : 0
+                if failures == 3 { throw error }
+                try await store.markThread(thread, triedAt: pass, readTo: since)
             }
         }
-        try await note(posts.filter { $0.user == me })
+    }
+
+    private func queue(_ posts: [SlackPost], isMine: Bool, isTrial: Bool, now: Date) async throws {
         let people = SlackPeople(client: client, store: store)
         var candidates: [AskCandidate] = []
         for post in posts {
-            guard let kind = SlackGate.kind(of: post, for: me, isMyThread: true), let user = post.user,
-                try await !people.isBot(user)
+            var isMyThread = isMine
+            if !isMine, !post.isDirect, let thread = post.thread {
+                isMyThread = try await store.isMyThread(post.channel, thread)
+            }
+            guard let kind = SlackGate.kind(of: post, for: me, isMyThread: isMyThread),
+                let user = post.user, try await !people.isBot(user)
             else { continue }
             candidates.append(AskCandidate(post, kind))
         }
         try await store.queue(candidates, isTrial: isTrial, now: now)
     }
 
-    public func checkNext(now: Date = .now) async throws -> [NewAsk]? {
+    public enum Progress: Sendable { case idle, dropped, answered }
+
+    public func checkNext(now: Date = .now) async throws -> Progress {
         let burst = Self.firstBurst(of: try await store.waitingChecks(now: now))
-        guard let first = burst.first, let last = burst.last else { return nil }
+        guard let first = burst.first, let last = burst.last else { return .idle }
+        let keys = burst.map(\.key)
+        let attempts = burst.map(\.attempts).max() ?? 0
         do {
-            return try await check(burst, first, last, now)
+            let messages = try await context(first, last, wanted: Set(burst.map(\.ts)))
+            return try await check(burst, messages, now, attempts)
         } catch SlackError.failed(let problem) where Self.goneErrors.contains(problem) {
-            try await store.drop(burst.map(\.key))
-            return []
-        } catch DetectorError.unreadable {
-            try await store.retry(burst.map(\.key), at: now.addingTimeInterval(60), allowed: 3)
-            return []
-        } catch DetectorError.unreachable {
-            try await store.retry(burst.map(\.key), at: now.addingTimeInterval(600), allowed: 20)
-            throw DetectorError.unreachable
-        } catch SlackError.failed {
-            try await store.retry(burst.map(\.key), at: now.addingTimeInterval(300), allowed: 5)
-            return []
+            try await store.drop(keys)
+            return .dropped
+        } catch let error as SlackError where error.isAboutOneRequest {
+            guard !error.isTemporary, !error.isTokenRefusal, error != .unexpectedAnswer else {
+                try await store.postpone(keys, until: now.addingTimeInterval(300))
+                throw error
+            }
+            try await store.retry(keys, at: now.addingTimeInterval(300), allowed: 5)
+            return .dropped
         }
     }
 
@@ -110,14 +131,14 @@ public struct AskFinder: Sendable {
     }
 
     private func check(
-        _ burst: [WaitingCheck], _ first: WaitingCheck, _ last: WaitingCheck, _ now: Date
-    ) async throws -> [NewAsk] {
+        _ burst: [WaitingCheck], _ messages: [SlackMessage], _ now: Date, _ attempts: Int
+    ) async throws -> Progress {
+        let first = burst[0]
         let wanted = Set(burst.map(\.ts))
-        let messages = try await context(first, last, wanted: wanted)
         let new = messages.filter { wanted.contains($0.ts) && $0.isFromAPerson && $0.user != me }
         let gone = wanted.subtracting(new.map(\.ts))
         try await store.drop(gone.map { SlackMessageKey(channel: first.channel, ts: $0) })
-        guard !new.isEmpty else { return [] }
+        guard !new.isEmpty else { return .dropped }
 
         let people = SlackPeople(client: client, store: store)
         var names: [String: String] = [:]
@@ -127,58 +148,72 @@ public struct AskFinder: Sendable {
             }
         }
         let place = try await people.place(first.channel)
-        var seen: [String: AskDetails] = [:]
+        var details: [String: AskDetails] = [:]
         for message in new {
-            seen[message.ts] = AskDetails(
+            details[message.ts] = AskDetails(
                 author: message.user.flatMap { names[$0] }, place: place,
                 snippet: SlackText.title(of: message, names: names),
                 permalink: try await client.permalink(SlackMessageKey(channel: first.channel, ts: message.ts)),
-                hasReplied: messages.contains { $0.user == me && $0.time > message.time })
+                hasReplied: messages.contains {
+                    $0.user == me && $0.time > message.time
+                        && (!first.conversation.isEmpty || $0.isRoot || $0.thread_ts == message.ts)
+                })
         }
-        try await store.describe(first.channel, seen)
 
         let known = try await store.openAsks(first.channel)
-        let ids = Dictionary(uniqueKeysWithValues: messages.enumerated().map { ("m\($0 + 1)", $1.ts) })
         let question = AskQuestion(
             now: Self.stamp(now), user_name: try await people.name(of: me),
             conversation: first.kind.isDirect || first.conversation.isEmpty ? place : "thread in \(place)",
-            open_todos: known.enumerated().map { .init(id: "T\($0 + 1)", title: $1.title) },
+            open_todos: known.enumerated().map { .init(id: "T\($0 + 1)", title: Redactor.clean($1.title)) },
             messages: messages.enumerated().map { index, message in
                 .init(
                     id: "m\(index + 1)", sender: message.user.flatMap { names[$0] } ?? "someone",
-                    is_me: message.user == me, is_new: seen[message.ts] != nil,
+                    is_me: message.user == me, is_new: details[message.ts] != nil,
                     time: Self.stamp(Date(timeIntervalSince1970: message.time)),
                     text: Redactor.clean(message.words(names)))
             })
-        guard try await store.countCall(now: now) else { throw DetectorError.dailyLimit }
-        let answers = try await detector.requests(in: question)
+        let keys = new.map { SlackMessageKey(channel: first.channel, ts: $0.ts) }
+        let answers = try await ask(question, keys, details, now, attempts)
 
+        let ids = Dictionary(uniqueKeysWithValues: messages.enumerated().map { ("m\($0 + 1)", $1.ts) })
         var found: [String: AskAnswer] = [:]
         for answer in answers {
-            guard let ts = ids[answer.message_id], seen[ts] != nil, found[ts] == nil else { continue }
+            guard let ts = ids[answer.message_id], details[ts] != nil, found[ts] == nil else { continue }
             found[ts] = answer
         }
-        var added: [NewAsk] = []
-        for message in new {
-            let key = SlackMessageKey(channel: first.channel, ts: message.ts)
-            guard let answer = found[message.ts], let title = Self.title(answer.title) else {
-                try await store.settle(key, as: "skip", title: nil, due: nil, confidence: nil, now: now)
-                continue
+        try await store.settle(first.channel, new.compactMap { message in
+            guard let seen = details[message.ts] else { return nil }
+            var verdict = Verdict(ts: message.ts, details: seen)
+            if let answer = found[message.ts], let title = Self.title(answer.title) {
+                verdict.title = title
+                verdict.due = Self.due(answer.due_date, now: now)
+                verdict.confidence = answer.confidence
+                verdict.followUp = known.indices.first { "T\($0 + 1)" == answer.follow_up_of }.map { known[$0] }
             }
-            let due = Self.due(answer.due_date, now: now)
-            if let index = known.indices.first(where: { "T\($0 + 1)" == answer.follow_up_of }) {
-                try await store.settle(
-                    key, as: "followup", title: title, due: due, confidence: answer.confidence, now: now)
-                try await store.chase(known[index], due: due)
-                continue
+            return verdict
+        }, now: now)
+        return .answered
+    }
+
+    private func ask(
+        _ question: AskQuestion, _ keys: [SlackMessageKey], _ details: [String: AskDetails],
+        _ now: Date, _ attempts: Int
+    ) async throws -> [AskAnswer] {
+        guard try await store.countCall(now: now) else { throw DetectorError.dailyLimit }
+        do {
+            return try await detector.requests(in: question)
+        } catch let error as DetectorError {
+            switch error {
+            case .notInstalled, .loggedOut, .usageLimit, .dailyLimit:
+                try await store.uncountCall()
+            case .unreadable:
+                try await store.retry(keys, at: now.addingTimeInterval(60), allowed: 3, details: details)
+            case .unreachable, .broken:
+                let wait = min(60 * pow(2, Double(attempts)), 3600)
+                try await store.retry(keys, at: now.addingTimeInterval(wait), allowed: 30, details: details)
             }
-            try await store.settle(key, as: "ask", title: title, due: due, confidence: answer.confidence, now: now)
-            guard !first.is_trial, let todo = try await store.accept(key, now: now) else { continue }
-            added.append(NewAsk(
-                todo: todo, title: title, author: seen[message.ts]?.author,
-                isUrgent: answer.confidence == .high && seen[message.ts]?.hasReplied == false))
+            throw error
         }
-        return added
     }
 
     private func context(
@@ -187,9 +222,13 @@ public struct AskFinder: Sendable {
         var all: [String: SlackMessage] = [:]
         let thread = first.conversation
         if thread.isEmpty {
-            for message in try await client.history(first.channel, until: last.ts, limit: 40)
-                + client.history(first.channel, after: last.ts, until: last.time + 86400, limit: 40) {
-                all[message.ts] = message
+            let recent = try await client.history(first.channel, before: first.ts, limit: 10)
+            let range = try await client.history(first.channel, from: first.ts, to: last.time + 86400)
+            for message in recent + range { all[message.ts] = message }
+            for message in range where wanted.contains(message.ts) && message.reply_count ?? 0 > 0 {
+                for reply in try await client.replies(first.channel, message.ts, since: message.time) {
+                    all[reply.ts] = all[reply.ts] ?? reply
+                }
             }
         } else {
             for message in try await client.replies(first.channel, thread, since: first.time - 7 * 86400) {
@@ -199,10 +238,10 @@ public struct AskFinder: Sendable {
         let sorted = all.values.sorted { $0.time < $1.time }
         let before = sorted.filter { $0.time < first.time }
         let root = before.first { $0.ts == thread }
-        let recent = before.suffix(8).filter { $0.ts != thread }
+        let recent = before.filter { $0.ts != thread }.suffix(8)
         let during = sorted.filter { $0.time >= first.time && $0.time <= last.time }
-        let extra = during.filter { !wanted.contains($0.ts) }.suffix(20).map(\.ts)
-        let after = sorted.filter { $0.time > last.time }.prefix(8)
+        let extra = Set(during.filter { !wanted.contains($0.ts) }.suffix(20).map(\.ts))
+        let after = sorted.filter { $0.time > last.time }.prefix(12)
         return (root.map { [$0] } ?? []) + recent
             + during.filter { wanted.contains($0.ts) || extra.contains($0.ts) } + after
     }
@@ -216,7 +255,8 @@ public struct AskFinder: Sendable {
     }
 
     static func title(_ text: String) -> String? {
-        let words = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let words = text.filter { !$0.unicodeScalars.contains("\0") }
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !words.isEmpty else { return nil }
         return words.count > 120 ? words.prefix(119) + "…" : words
     }

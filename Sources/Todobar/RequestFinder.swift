@@ -7,7 +7,9 @@ final class RequestFinder {
     private(set) var found = FoundRequests()
     private(set) var isBusy = false
     private(set) var problem: String?
+    private(set) var saveProblem: String?
     private(set) var isOverdue = false
+    private(set) var isHeldBySlack = false
 
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onNew: (([NewAsk]) -> Void)?
@@ -20,9 +22,20 @@ final class RequestFinder {
     @ObservationIgnored private var sleeper: Task<Void, Never>?
     @ObservationIgnored private var pokes = 0
     @ObservationIgnored private var nextCatchUp = Date.distantPast
-    @ObservationIgnored private var blockedUntil = Date.distantPast
+    @ObservationIgnored private var pass: Pass?
+    @ObservationIgnored private var slackUntil = Date.distantPast
+    @ObservationIgnored private var claudeUntil = Date.distantPast
+    @ObservationIgnored private var catchUpProblem: String?
+    @ObservationIgnored private var checkProblem: String?
+    @ObservationIgnored private var unreadable = 0
     @ObservationIgnored private var failingSince: SuspendingClock.Instant?
     @ObservationIgnored private var fresh: [NewAsk] = []
+
+    private struct Pass {
+        let isTrial: Bool
+        let startedAt = Date.now
+        var hasSearched = false
+    }
 
     init(store: TodoStore, detector: any RequestDetector) {
         self.store = store
@@ -38,12 +51,19 @@ final class RequestFinder {
     }
     var needsAttention: Bool { isActive && isOverdue }
 
-    var summary: String {
+    var progress: String? {
         if let problem, isActive { return problem }
+        let count = found.waiting
+        if isHeldBySlack, isActive {
+            return "Slack asked us to wait" + (count > 0 ? ", \(count) messages left" : "")
+        }
         if found.watch.isLoadingTrial { return "Reading the last 3 days" }
-        if found.waiting > 0, isBusy { return "Checking, \(found.waiting) messages left" }
-        if !toReview.isEmpty { return "\(toReview.count) to review" }
-        return isOn ? "On" : "Off"
+        guard count > 0 else { return nil }
+        return count == 1 ? "Checking 1 message" : "Checking \(count) messages"
+    }
+
+    var summary: String {
+        progress ?? (toReview.isEmpty ? isOn ? "On" : "Off" : "\(toReview.count) to review")
     }
 
     func attach(_ client: SlackClient, me: String) {
@@ -53,13 +73,15 @@ final class RequestFinder {
         let job = AskFinder(client: client, store: store, me: me, detector: detector)
         self.job = job
         nextCatchUp = .distantPast
-        blockedUntil = .distantPast
+        pass = nil
+        slackUntil = .distantPast
+        claudeUntil = .distantPast
         loop = Task { [weak self] in
             await previous?.value
             while !Task.isCancelled {
                 guard let self else { return }
                 let seen = self.pokes
-                guard await self.step(job) else { return }
+                await self.step(job)
                 await self.rest(since: seen)
             }
         }
@@ -72,6 +94,17 @@ final class RequestFinder {
         await running?.value
         job = nil
         isBusy = false
+    }
+
+    func reset() {
+        found = FoundRequests()
+        fresh = []
+        pass = nil
+        unreadable = 0
+        saveProblem = nil
+        isHeldBySlack = false
+        (catchUpProblem, checkProblem) = (nil, nil)
+        report()
     }
 
     func reload() async {
@@ -91,27 +124,35 @@ final class RequestFinder {
         if try await job.receive(post) { poke() }
     }
 
-    func startTrial() async { await change { try await $0.startTrial() } }
+    func startTrial() async {
+        nextCatchUp = .now
+        await change(retriesClaude: true) { try await $0.startTrial() }
+    }
     func setOn(_ isOn: Bool) async {
         nextCatchUp = .now
-        await change { try await $0.setWatching(isOn) }
+        await change(retriesClaude: true) { try await $0.setWatching(isOn) }
     }
     func answer(_ request: FoundRequest, isRequest: Bool) async {
         await change { try await $0.answer(request, isRequest: isRequest) }
     }
-    func checkFailedAgain() async { await change { try await $0.checkFailedAgain() } }
+    func checkFailedAgain() async {
+        await change(retriesClaude: true) { try await $0.checkFailedAgain() }
+    }
     func mute(_ todo: UUID) async { await change { try await $0.mute(todo) } }
     func unmute(_ mute: SlackMute) async { await change { try await $0.unmute(mute) } }
 
-    private func change(_ work: (TodoStore) async throws -> Void) async {
+    private func change(
+        retriesClaude: Bool = false, _ work: (TodoStore) async throws -> Void
+    ) async {
         do {
             try await work(store)
+            saveProblem = nil
         } catch {
-            problem = "That change wasn't saved. Try again."
+            saveProblem = "That change wasn't saved. Try again."
         }
         await reload()
         onChange?()
-        blockedUntil = .distantPast
+        if retriesClaude { claudeUntil = .distantPast }
         poke()
     }
 
@@ -120,61 +161,130 @@ final class RequestFinder {
         sleeper?.cancel()
     }
 
-    private func step(_ job: AskFinder) async -> Bool {
-        guard Date.now >= blockedUntil else { return true }
-        do {
-            await reload()
-            let watch = try await store.watch()
-            if watch.isLoadingTrial, let from = watch.trial_from {
-                isBusy = true
-                let start = Date.now
-                try await job.catchUp(from: from, isTrial: true)
-                try await store.finishLoadingTrial(startedAt: start)
-                await reload()
-            }
-            if watch.is_on, Date.now >= nextCatchUp {
-                isBusy = true
-                let start = Date.now
-                nextCatchUp = .distantFuture
-                let from = max(
-                    (watch.caught_up_to ?? start.timeIntervalSince1970) - 900,
-                    start.timeIntervalSince1970 - 7 * 86400)
-                try await job.catchUp(from: from, isTrial: false)
-                try await store.setCaughtUp(to: start.timeIntervalSince1970)
-                nextCatchUp = min(nextCatchUp, .now.addingTimeInterval(3600))
-            }
-            while !Task.isCancelled, let added = try await job.checkNext() {
-                isBusy = true
-                fresh += added
-                worked()
-                await reload()
-                if !added.isEmpty { onChange?() }
-            }
-            announce()
-            worked()
-        } catch is CancellationError {
-            isBusy = false
-            return false
-        } catch SlackError.unauthorized {
-            isBusy = false
-            return false
-        } catch SlackError.rateLimited(let seconds) {
-            pause(seconds)
-        } catch let error as DetectorError {
-            switch error {
-            case .notInstalled: failed("Claude Code isn't installed on this Mac", 300)
-            case .loggedOut: failed("Claude Code needs you to log in again", 120)
-            case .usageLimit: failed("Your Claude usage limit is reached", 600)
-            case .dailyLimit: failed("Today's limit of Claude checks is reached", 1800)
-            case .unreachable, .unreadable: failed("Claude can't be reached", 60)
-            }
-        } catch {
-            guard !Task.isCancelled else { return false }
-            failed("Slack messages can't be checked right now", 30)
+    private func step(_ job: AskFinder) async {
+        await reload()
+        if Date.now >= slackUntil {
+            isHeldBySlack = false
+            await catchUp(job)
         }
+        if Date.now >= max(slackUntil, claudeUntil), !Task.isCancelled { await check(job) }
+        guard !Task.isCancelled else { return }
         isBusy = false
         await reload()
-        return true
+        report()
+        announce()
+    }
+
+    private func catchUp(_ job: AskFinder) async {
+        guard Date.now >= nextCatchUp else { return }
+        do {
+            let watch = try await store.watch()
+            guard watch.isLoadingTrial || watch.is_on else { return }
+            isBusy = true
+            let wanted = nextCatchUp
+            var current = pass.flatMap { $0.isTrial == watch.isLoadingTrial ? $0 : nil }
+                ?? Pass(isTrial: watch.isLoadingTrial)
+            let began = current.startedAt.timeIntervalSince1970
+            let floor = (current.isTrial ? watch.trial_from : watch.watching_since) ?? began
+            let start = current.isTrial ? floor
+                : max((watch.caught_up_to ?? began) - 900, floor, began - 30 * 86400)
+            pass = current
+            if !current.hasSearched {
+                try await job.search(from: start, isTrial: current.isTrial)
+                current.hasSearched = true
+                pass = current
+            }
+            try await job.readThreads(from: start, notBefore: floor, pass: began, isTrial: current.isTrial)
+            if current.isTrial {
+                try await store.finishLoadingTrial(startedAt: current.startedAt)
+            } else {
+                try await store.setCaughtUp(to: began)
+            }
+            pass = nil
+            catchUpProblem = nil
+            if nextCatchUp == wanted { nextCatchUp = .now.addingTimeInterval(3600) }
+        } catch SlackError.rateLimited(let seconds) {
+            hold(seconds)
+        } catch {
+            guard !Task.isCancelled else { return }
+            catchUpProblem = text(for: error)
+            nextCatchUp = .now.addingTimeInterval(60)
+        }
+    }
+
+    private func check(_ job: AskFinder) async {
+        do {
+            while !Task.isCancelled {
+                let added = try await store.acceptNew()
+                if !added.isEmpty {
+                    fresh += added
+                    onChange?()
+                }
+                switch try await job.checkNext() {
+                case .idle:
+                    if found.waiting == 0 { checkProblem = nil }
+                    return
+                case .dropped: break
+                case .answered:
+                    isBusy = true
+                    unreadable = 0
+                    checkProblem = nil
+                }
+                report()
+                await reload()
+            }
+        } catch SlackError.rateLimited(let seconds) {
+            hold(seconds)
+        } catch let error as DetectorError {
+            guard !Task.isCancelled else { return }
+            let seconds: Double
+            switch error {
+            case .notInstalled: (checkProblem, seconds) = ("Claude Code isn't installed on this Mac", 300)
+            case .loggedOut: (checkProblem, seconds) = ("Claude Code needs you to log in again", 120)
+            case .usageLimit: (checkProblem, seconds) = ("Your Claude usage limit is reached", 600)
+            case .dailyLimit: (checkProblem, seconds) = ("Today's limit of Claude checks is reached", 1800)
+            case .unreachable: (checkProblem, seconds) = ("Claude can't be reached", 60)
+            case .broken: (checkProblem, seconds) = ("Claude Code isn't working. Try updating it.", 300)
+            case .unreadable:
+                unreadable += 1
+                seconds = unreadable < 3 ? 1 : 600
+                if unreadable >= 3 { checkProblem = "Claude's answers can't be read" }
+            }
+            claudeUntil = .now.addingTimeInterval(seconds)
+        } catch {
+            guard !Task.isCancelled else { return }
+            checkProblem = text(for: error)
+            claudeUntil = .now.addingTimeInterval(30)
+        }
+    }
+
+    private func text(for error: any Error) -> String {
+        switch error {
+        case SlackError.unauthorized: "Slack refused the user token"
+        case SlackError.failed("missing_scope"): "The Slack token is missing a permission"
+        case is SlackError, is URLError: "Slack can't be reached"
+        default: "Slack messages can't be checked right now"
+        }
+    }
+
+    private func hold(_ seconds: Double) {
+        slackUntil = .now.addingTimeInterval(seconds)
+        isHeldBySlack = true
+    }
+
+    private func report() {
+        problem = checkProblem ?? catchUpProblem
+        guard let problem else {
+            failingSince = nil
+            isOverdue = false
+            return
+        }
+        if failingSince == nil { failingSince = .now }
+        guard let failingSince, !isOverdue, isActive,
+            failingSince.duration(to: .now) > .seconds(patience)
+        else { return }
+        isOverdue = true
+        onTrouble?(problem)
     }
 
     private func announce() {
@@ -183,32 +293,10 @@ final class RequestFinder {
         fresh = []
     }
 
-    private func worked() {
-        problem = nil
-        failingSince = nil
-        isOverdue = false
-    }
-
-    private func pause(_ seconds: Double) {
-        blockedUntil = .now.addingTimeInterval(seconds)
-        nextCatchUp = min(nextCatchUp, blockedUntil)
-    }
-
-    private func failed(_ text: String, _ seconds: Double) {
-        announce()
-        problem = text
-        pause(seconds)
-        if failingSince == nil { failingSince = .now }
-        guard let failingSince, !isOverdue, isActive,
-            failingSince.duration(to: .now) > .seconds(patience)
-        else { return }
-        isOverdue = true
-        onTrouble?(text)
-    }
-
     private func rest(since seen: Int) async {
         let due = (try? await store.nextCheck()) ?? nil
-        let next = max(min(isOn ? nextCatchUp : .distantFuture, due ?? .distantFuture), blockedUntil)
+        let catchUp = isOn || found.watch.isLoadingTrial ? max(nextCatchUp, slackUntil) : .distantFuture
+        let next = min(catchUp, max(due ?? .distantFuture, slackUntil, claudeUntil))
         let wait = min(max(next.timeIntervalSinceNow, 0.2), 3600)
         guard !Task.isCancelled, seen == pokes else { return }
         let nap = Task { _ = try? await Task.sleep(for: .seconds(wait), tolerance: .seconds(min(wait / 10, 5))) }

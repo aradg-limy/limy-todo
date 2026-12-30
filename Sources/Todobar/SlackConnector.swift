@@ -161,6 +161,7 @@ final class SlackConnector {
             try await store.forgetSlack()
             try await vault.change { $0.slack = nil }
             tokens = nil
+            finder.reset()
             state = .off
             lastSuccess = nil
             failingSince = nil

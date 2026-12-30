@@ -231,7 +231,7 @@ enum Main {
         }
         Task {
             do {
-                try await Vault().change { $0.slack = SlackTokens(user: user, app: app) }
+                try await Vault.keychain().change { $0.slack = SlackTokens(user: user, app: app) }
                 print("Saved. If Todobar is running, quit and reopen it to use the new tokens.")
                 exit(0)
             } catch {
@@ -252,7 +252,7 @@ enum Main {
 
         let store = TodoStore(socketPath: paths.socket, database: "todobar")
         let model = AppModel(
-            store: store, detector: ClaudeDetector(folder: paths.home.appending(path: "claude")))
+            store: store, vault: .keychain(), detector: ClaudeDetector(folder: paths.home.appending(path: "claude")))
         let delegate = AppDelegate(model: model)
         let app = NSApplication.shared
         app.delegate = delegate
