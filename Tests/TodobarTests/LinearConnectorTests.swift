@@ -27,7 +27,8 @@ import TodoCore
     }
 
     @Test func startsDisconnectedWithoutAskingForAttention() {
-        let linear = LinearConnector(store: TodoStore(socketPath: "/nonexistent", database: "none"))
+        let linear = LinearConnector(
+            store: TodoStore(socketPath: "/nonexistent", database: "none"), vault: Vault())
         #expect(linear.isConnected == false)
         #expect(linear.needsAttention == false)
     }

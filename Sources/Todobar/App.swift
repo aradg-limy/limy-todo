@@ -84,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(calendarChanged), name: .EKEventStoreChanged, object: nil)
         Task { await model.linear.start() }
+        Task { await model.slack.start() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -113,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func woke() {
         model.start()
         model.linear.sync()
+        model.slack.sync()
         model.calendar.refresh()
     }
 
@@ -125,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         withObservationTracking {
             let count = model.badge
             let down = model.isUnavailable || model.linear.needsAttention
-                || model.calendar.needsAttention
+                || model.calendar.needsAttention || model.slack.needsAttention
             let label = "Todos, \(count) open" + (down ? ", needs attention" : "")
             item?.button?.image = NSImage(
                 systemSymbolName: down ? "exclamationmark.square" : "checkmark.square",
@@ -220,7 +222,27 @@ private func editMenu() -> NSMenu {
 
 @main
 enum Main {
+    private static func saveSlackTokens() {
+        guard let user = readLine(), let app = readLine(), user.hasPrefix("xoxp-"), app.hasPrefix("xapp-")
+        else {
+            print("Expected the user token and the app token, one per line.")
+            exit(1)
+        }
+        Task {
+            do {
+                try await Vault().change { $0.slack = SlackTokens(user: user, app: app) }
+                print("Saved. If Todobar is running, quit and reopen it to use the new tokens.")
+                exit(0)
+            } catch {
+                print("The tokens couldn't be saved in the Keychain.")
+                exit(1)
+            }
+        }
+        dispatchMain()
+    }
+
     static func main() {
+        if CommandLine.arguments.contains("--save-slack-tokens") { return saveSlackTokens() }
         if Agent.takeOver() { exit(0) }
         let paths = Paths()
         try? FileManager.default.createDirectory(at: paths.home, withIntermediateDirectories: true)

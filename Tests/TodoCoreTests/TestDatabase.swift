@@ -3,7 +3,23 @@ import Logging
 import PostgresNIO
 @testable import TodoCore
 
+actor Turnstile {
+    private var free: Int
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(_ size: Int) { free = size }
+
+    func enter() async {
+        if free > 0 { free -= 1 } else { await withCheckedContinuation { waiting.append($0) } }
+    }
+
+    func leave() {
+        if waiting.isEmpty { free += 1 } else { waiting.removeFirst().resume() }
+    }
+}
+
 struct TestDatabase {
+    private static let turnstile = Turnstile(12)
     static let socket = ProcessInfo.processInfo.environment["TODOBAR_TEST_SOCKET"] ?? "/nonexistent"
     let name = "t_" + UUID().uuidString.replacing("-", with: "").lowercased()
 
@@ -23,6 +39,17 @@ struct TestDatabase {
     }
 
     static func with(_ body: (TodoStore, TestDatabase) async throws -> Void) async throws {
+        await turnstile.enter()
+        do {
+            try await run(body)
+        } catch {
+            await turnstile.leave()
+            throw error
+        }
+        await turnstile.leave()
+    }
+
+    private static func run(_ body: (TodoStore, TestDatabase) async throws -> Void) async throws {
         let database = TestDatabase()
         try await database.admin("create database \(database.name)")
         let store = TodoStore(socketPath: socket, database: database.name)

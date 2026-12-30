@@ -21,18 +21,13 @@ struct LinearChange: Sendable, Equatable, Decodable {
     func expects(_ state: String) -> Bool { state == baseState || state == sentState }
 }
 
-public struct LinearRefusal: Sendable, Equatable {
-    public let title: String
-    public let reason: String
-}
-
 extension LinearSync {
     static let settleTime: TimeInterval = 120
     static let resendLimit: TimeInterval = 600
     private static let allowedAttempts = 3
 
     public func sendChanges(
-        now: Date = .now, report: @Sendable (LinearRefusal) async -> Void = { _ in }
+        now: Date = .now, report: @Sendable (Refusal) async -> Void = { _ in }
     ) async throws {
         let due = try await store.dueLinearChanges(now: now)
         guard !due.isEmpty else { return }
@@ -58,7 +53,7 @@ extension LinearSync {
         }
     }
 
-    private func send(_ change: LinearChange, me: String, now: Date) async throws -> LinearRefusal? {
+    private func send(_ change: LinearChange, me: String, now: Date) async throws -> Refusal? {
         guard let target = try await client.target(id: change.issue) else {
             return try await refuse(change, "Your Linear key can't see this issue.", nil, now)
         }
@@ -121,10 +116,10 @@ extension LinearSync {
 
     private func refuse(
         _ change: LinearChange, _ reason: String, _ state: LinearIssue.State?, _ now: Date
-    ) async throws -> LinearRefusal? {
+    ) async throws -> Refusal? {
         guard try await store.refuse(change, reason: reason, state: state, now: now) else { return nil }
         let action = change.goal == .done ? "wasn't marked done" : "wasn't reopened"
-        return LinearRefusal(title: "\(change.identifier) \(action)", reason: reason)
+        return Refusal(title: "\(change.identifier) \(action)", reason: reason)
     }
 }
 

@@ -124,5 +124,80 @@ enum Migrations {
             $$
             """,
         ],
+        [
+            """
+            create table slack_items (
+              todo_id uuid primary key references todos (id) on delete cascade,
+              channel text,
+              ts text,
+              todo_ref text unique,
+              author text,
+              place text,
+              permalink text,
+              in_scope boolean not null default true,
+              is_missing boolean not null default false,
+              settled_at timestamptz,
+              problem text,
+              unique (channel, ts),
+              check ((channel is null) = (ts is null))
+            )
+            """,
+            """
+            create table slack_marks (
+              channel text not null,
+              ts text not null,
+              emoji text not null,
+              active boolean not null,
+              changed_at double precision not null,
+              needs_todo boolean not null default false,
+              is_old boolean not null default false,
+              primary key (channel, ts, emoji)
+            )
+            """,
+            """
+            create table slack_scans (
+              emoji text primary key, first_at timestamptz not null default now())
+            """,
+            """
+            create table slack_names (
+              id text primary key, name text not null, fetched_at timestamptz not null default now())
+            """,
+            """
+            create table slack_changes (
+              todo_id uuid primary key references slack_items (todo_id) on delete cascade,
+              token uuid not null default gen_random_uuid(),
+              goal text not null check (goal in ('done', 'open')),
+              send_after timestamptz not null,
+              attempts integer not null default 0,
+              is_sent boolean not null default false
+            )
+            """,
+            """
+            create function queue_slack_change(
+              todo uuid, was text, becomes text, send_at timestamptz, cancel_only boolean
+            ) returns boolean language plpgsql as $$
+            declare
+              wanted text := case when becomes = 'done' then 'done' else 'open' end;
+            begin
+              update slack_items set problem = null where todo_id = todo and problem is not null;
+              if (was = 'done') = (becomes = 'done') then
+                return false;
+              end if;
+              delete from slack_changes
+              where todo_id = todo and goal <> wanted and (cancel_only or not is_sent);
+              if found or cancel_only then
+                return false;
+              end if;
+              insert into slack_changes (todo_id, goal, send_after)
+              select todo_id, wanted, send_at
+              from slack_items where todo_id = todo and todo_ref is not null
+              on conflict (todo_id) do update
+              set token = excluded.token, goal = excluded.goal, send_after = excluded.send_after,
+                  attempts = 0;
+              return found;
+            end
+            $$
+            """,
+        ],
     ]
 }

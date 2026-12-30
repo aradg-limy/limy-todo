@@ -11,16 +11,18 @@ final class LinearConnector {
 
     private(set) var state = State.off
     private(set) var lastSuccess: Date?
-    private(set) var failingSince: Date?
+    private(set) var failingSince: Date? { didSet { if failingSince == nil { isOverdue = false } } }
+    private(set) var isOverdue = false
     private(set) var connectProblem: String?
     var keyDraft = ""
 
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var onTrouble: ((String) -> Void)?
-    @ObservationIgnored var onRefusal: ((LinearRefusal) -> Void)?
+    @ObservationIgnored var onRefusal: ((Refusal) -> Void)?
     @ObservationIgnored private var hasWarned = false
     @ObservationIgnored private let store: TodoStore
-    @ObservationIgnored private var secrets = Secrets()
+    @ObservationIgnored private let vault: Vault
+    @ObservationIgnored private var key: String?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var sleeper: Task<Void, Never>?
     @ObservationIgnored private var pokes = 0
@@ -29,17 +31,21 @@ final class LinearConnector {
     @ObservationIgnored private let transport: LinearClient.Transport
     private static let interval = 60.0
 
-    init(store: TodoStore, transport: @escaping LinearClient.Transport = LinearClient.network) {
+    init(
+        store: TodoStore, vault: Vault,
+        transport: @escaping LinearClient.Transport = LinearClient.network
+    ) {
         self.store = store
+        self.vault = vault
         self.transport = transport
     }
 
-    var isConnected: Bool { state != .off && state != .needsKeychain && secrets.linear != nil }
+    var isConnected: Bool { state != .off && state != .needsKeychain && key != nil }
 
     var needsAttention: Bool {
         switch state {
         case .needsKeychain, .badKey: true
-        case .failing: Date.now.timeIntervalSince(failingSince ?? .now) > 1800
+        case .failing: isOverdue
         case .off, .connecting, .working: false
         }
     }
@@ -58,12 +64,12 @@ final class LinearConnector {
 
     func start() async {
         do {
-            secrets = try await Keychain.load()
+            key = try await vault.load().linear
         } catch {
             state = .needsKeychain
             return
         }
-        guard let key = secrets.linear else {
+        guard let key else {
             state = .off
             return
         }
@@ -79,10 +85,8 @@ final class LinearConnector {
         connectProblem = nil
         do {
             _ = try await LinearClient(key: key, transport: transport).viewer()
-            var updated = secrets
-            updated.linear = key
-            try await Keychain.save(updated)
-            secrets = updated
+            try await vault.change { $0.linear = key }
+            self.key = key
             keyDraft = ""
             begin(key: key)
         } catch {
@@ -99,24 +103,23 @@ final class LinearConnector {
         let running = loop
         running?.cancel()
         await running?.value
-        var updated = secrets
-        updated.linear = nil
+        connectProblem = nil
         do {
-            try await Keychain.save(updated)
-            secrets = updated
+            try await store.forgetLinear()
+            try await vault.change { $0.linear = nil }
+            key = nil
             state = .off
             lastSuccess = nil
             failingSince = nil
-            try await store.forgetLinear()
         } catch {
             connectProblem = "Couldn't disconnect fully. Try again."
-            if let key = secrets.linear { begin(key: key) }
+            if let key { begin(key: key) }
         }
         onChange?()
     }
 
     func sync() {
-        if state == .badKey, let key = secrets.linear { return begin(key: key) }
+        if state == .badKey, let key { return begin(key: key) }
         nextRun = .now
         changed()
     }
@@ -142,8 +145,10 @@ final class LinearConnector {
             await previous?.value
             var failures = 0
             while !Task.isCancelled {
-                guard let self, await self.step(job, &failures) else { return }
-                await self.rest()
+                guard let self else { return }
+                let seen = self.pokes
+                guard await self.step(job, &failures) else { return }
+                await self.rest(since: seen)
             }
         }
     }
@@ -185,13 +190,12 @@ final class LinearConnector {
         return true
     }
 
-    private func refused(_ refusal: LinearRefusal) {
+    private func refused(_ refusal: Refusal) {
         onRefusal?(refusal)
         onChange?()
     }
 
-    private func rest() async {
-        let seen = pokes
+    private func rest(since seen: Int) async {
         let due = (try? await store.nextLinearChange()) ?? nil
         let next = max(min(nextRun, due ?? .distantFuture), blockedUntil)
         let wait = max(next.timeIntervalSinceNow, 0.2)
@@ -212,6 +216,7 @@ final class LinearConnector {
 
     private func failed(_ problem: String) {
         if failingSince == nil { failingSince = .now }
+        if let failingSince, Date.now.timeIntervalSince(failingSince) > 1800 { isOverdue = true }
         if needsAttention, !hasWarned {
             hasWarned = true
             onTrouble?(problem)

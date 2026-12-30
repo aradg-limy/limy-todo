@@ -1,0 +1,288 @@
+import Foundation
+
+public struct SlackTokens: Sendable, Equatable, Codable {
+    public let user: String
+    public let app: String
+
+    public init(user: String, app: String) {
+        self.user = user
+        self.app = app
+    }
+}
+
+public enum SlackError: Error, Equatable {
+    case unauthorized
+    case rateLimited(seconds: Double)
+    case failed(String)
+    case unexpectedAnswer
+
+    public var isTokenRefusal: Bool {
+        switch self {
+        case .unauthorized: true
+        case .failed(let problem): Self.refusals.contains(problem)
+        case .rateLimited, .unexpectedAnswer: false
+        }
+    }
+
+    var isTemporary: Bool {
+        guard case .failed(let problem) = self else { return false }
+        return Self.outages.contains(problem)
+    }
+
+    private static let refusals: Set<String> = [
+        "not_allowed_token_type", "missing_scope", "no_permission", "access_denied",
+        "team_access_not_granted",
+    ]
+    private static let outages: Set<String> = [
+        "internal_error", "fatal_error", "service_unavailable", "request_timeout",
+    ]
+}
+
+public struct SlackIdentity: Sendable, Equatable, Decodable {
+    public let user_id: String
+    public let team_id: String
+    public let team: String?
+}
+
+struct SlackMessageKey: Sendable, Hashable, Codable {
+    let channel: String
+    let ts: String
+}
+
+struct SlackMarkKey: Sendable, Hashable, Codable {
+    let channel: String
+    let ts: String
+    let emoji: String
+}
+
+struct SlackTodo: Sendable, Equatable, Decodable {
+    let id: String
+    let title: String?
+    let status: String
+    let channel_id: String?
+    let message_ts: String?
+    let permalink: String?
+    let date_created: Double?
+
+    var message: SlackMessageKey? {
+        guard let channel_id, let message_ts else { return nil }
+        return SlackMessageKey(channel: channel_id, ts: message_ts)
+    }
+}
+
+struct SlackMessage: Sendable, Decodable {
+    struct Reaction: Sendable, Decodable {
+        let name: String
+        let users: [String]?
+    }
+    struct File: Sendable, Decodable {
+        let title: String?
+        let name: String?
+    }
+    struct Attachment: Sendable, Decodable {
+        let text: String?
+        let fallback: String?
+    }
+    struct Bot: Sendable, Decodable {
+        let name: String?
+    }
+
+    let ts: String
+    let text: String?
+    let user: String?
+    let username: String?
+    let bot_profile: Bot?
+    let reactions: [Reaction]?
+    let files: [File]?
+    let attachments: [Attachment]?
+
+    func isMarked(_ emoji: String, by person: String) -> Bool {
+        reactions?.contains { $0.name == emoji && $0.users?.contains(person) == true } == true
+    }
+}
+
+public struct SlackClient: Sendable {
+    public typealias Transport = LinearClient.Transport
+
+    private let tokens: SlackTokens
+    private let transport: Transport
+
+    public init(tokens: SlackTokens, transport: @escaping Transport = LinearClient.network) {
+        self.tokens = tokens
+        self.transport = transport
+    }
+
+    public func identity() async throws -> SlackIdentity {
+        try await call("auth.test")
+    }
+
+    public func socketAddress() async throws -> URL {
+        struct Answer: Decodable { let url: String }
+        let answer: Answer = try await call("apps.connections.open", token: tokens.app)
+        guard let url = URL(string: answer.url), url.scheme == "wss", let host = url.host(),
+            host == "slack.com" || host.hasSuffix(".slack.com")
+        else { throw SlackError.unexpectedAnswer }
+        return url
+    }
+
+    func todos(status: String) async throws -> (todos: [SlackTodo], pages: Int) {
+        struct Answer: Decodable {
+            let todos: [SlackTodo]
+            let response_metadata: Paging?
+        }
+        var found: [SlackTodo] = []
+        var pages = 0
+        try await eachPage { cursor in
+            let answer: Answer = try await call(
+                "todos.list",
+                ["status": status, "sort_by": "date_created", "limit": "50"].adding("cursor", cursor))
+            found += answer.todos
+            pages += 1
+            return answer.response_metadata?.next_cursor
+        }
+        return (found, pages)
+    }
+
+    func setTodo(_ id: String, isDone: Bool) async throws {
+        struct Answer: Decodable {}
+        let _: Answer = try await call(
+            "todos.update", ["todo_id": id, "status": isDone ? "completed" : "pending"])
+    }
+
+    func marks(_ emojis: Set<String>, by person: String) async throws -> Set<SlackMarkKey> {
+        struct Item: Decodable {
+            let type: String?
+            let channel: String?
+            let message: SlackMessage?
+        }
+        struct Answer: Decodable {
+            let items: [Item]
+            let response_metadata: Paging?
+        }
+        var found = Set<SlackMarkKey>()
+        try await eachPage { cursor in
+            let answer: Answer = try await call(
+                "reactions.list",
+                ["user": person, "full": "true", "limit": "200"].adding("cursor", cursor))
+            for item in answer.items where item.type == "message" {
+                guard let channel = item.channel, let message = item.message else { continue }
+                for emoji in emojis where message.isMarked(emoji, by: person) {
+                    found.insert(SlackMarkKey(channel: channel, ts: message.ts, emoji: emoji))
+                }
+            }
+            return answer.response_metadata?.next_cursor
+        }
+        return found
+    }
+
+    func message(_ key: SlackMessageKey) async throws -> SlackMessage {
+        struct Answer: Decodable { let message: SlackMessage }
+        let answer: Answer = try await call(
+            "reactions.get", ["channel": key.channel, "timestamp": key.ts, "full": "true"])
+        return answer.message
+    }
+
+    func permalink(_ key: SlackMessageKey) async throws -> String {
+        struct Answer: Decodable { let permalink: String }
+        let answer: Answer = try await call(
+            "chat.getPermalink", ["channel": key.channel, "message_ts": key.ts])
+        return answer.permalink
+    }
+
+    func personName(_ id: String) async throws -> String {
+        struct Answer: Decodable {
+            struct User: Decodable {
+                struct Profile: Decodable {
+                    let display_name: String?
+                    let real_name: String?
+                }
+                let name: String?
+                let profile: Profile?
+            }
+            let user: User
+        }
+        let user = (try await call("users.info", ["user": id]) as Answer).user
+        return [user.profile?.display_name, user.profile?.real_name, user.name]
+            .compactMap { $0 }.first { !$0.isEmpty } ?? "someone"
+    }
+
+    func placeName(_ id: String) async throws -> String {
+        struct Answer: Decodable {
+            struct Channel: Decodable {
+                let name: String?
+                let is_im: Bool?
+                let is_mpim: Bool?
+            }
+            let channel: Channel
+        }
+        let channel = (try await call("conversations.info", ["channel": id]) as Answer).channel
+        if channel.is_im == true { return "direct message" }
+        if channel.is_mpim == true { return "group message" }
+        return channel.name.map { "#" + $0 } ?? "a channel"
+    }
+
+    private struct Paging: Decodable { let next_cursor: String? }
+
+    private struct Verdict: Decodable {
+        let ok: Bool
+        let error: String?
+    }
+
+    private func eachPage(_ load: (String?) async throws -> String?) async throws {
+        var cursor: String?
+        for _ in 0..<50 {
+            let next = try await load(cursor)
+            guard let next, !next.isEmpty else { return }
+            guard next != cursor else { throw SlackError.unexpectedAnswer }
+            cursor = next
+        }
+        throw SlackError.unexpectedAnswer
+    }
+
+    private func call<Value: Decodable>(
+        _ method: String, _ parameters: [String: String] = [:], token: String? = nil
+    ) async throws -> Value {
+        var request = URLRequest(url: URL(string: "https://slack.com/api/\(method)")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(token ?? tokens.user)", forHTTPHeaderField: "Authorization")
+        request.setValue(
+            "application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(Self.form(parameters).utf8)
+        let (data, response) = try await transport(request)
+        guard let http = response as? HTTPURLResponse else { throw SlackError.unexpectedAnswer }
+        let wait = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 60
+        if http.statusCode == 429 { throw SlackError.rateLimited(seconds: min(max(wait, 1), 3600)) }
+        guard let verdict = try? JSONDecoder().decode(Verdict.self, from: data) else {
+            throw SlackError.unexpectedAnswer
+        }
+        guard verdict.ok else {
+            switch verdict.error ?? "" {
+            case "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive":
+                throw SlackError.unauthorized
+            case "ratelimited", "rate_limited":
+                throw SlackError.rateLimited(seconds: min(max(wait, 1), 3600))
+            case let problem: throw SlackError.failed(problem)
+            }
+        }
+        guard let value = try? JSONDecoder().decode(Value.self, from: data) else {
+            throw SlackError.unexpectedAnswer
+        }
+        return value
+    }
+
+    private static func form(_ parameters: [String: String]) -> String {
+        let safe = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return parameters.sorted { $0.key < $1.key }.map {
+            "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: safe) ?? "")"
+        }.joined(separator: "&")
+    }
+}
+
+extension [String: String] {
+    fileprivate func adding(_ key: String, _ value: String?) -> [String: String] {
+        guard let value else { return self }
+        return merging([key: value]) { $1 }
+    }
+}

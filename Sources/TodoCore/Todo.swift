@@ -19,11 +19,15 @@ public struct Todo: Identifiable, Sendable, Equatable {
     public let planned: Bool
     public let issue: IssueInfo?
     public let meeting: MeetingInfo?
+    public let message: MessageInfo?
+
+    public var isWaiting: Bool { issue?.isWaiting == true || message?.isWaiting == true }
+    public var problem: String? { issue?.problem ?? message?.problem }
 
     public init(
         id: UUID, source: Source, title: String, status: Status, snoozedUntil: Date?,
         createdAt: Date, closedAt: Date?, planned: Bool = false,
-        issue: IssueInfo? = nil, meeting: MeetingInfo? = nil
+        issue: IssueInfo? = nil, meeting: MeetingInfo? = nil, message: MessageInfo? = nil
     ) {
         self.id = id
         self.source = source
@@ -35,7 +39,34 @@ public struct Todo: Identifiable, Sendable, Equatable {
         self.planned = planned
         self.issue = issue
         self.meeting = meeting
+        self.message = message
     }
+}
+
+public struct MessageInfo: Sendable, Equatable {
+    public let author: String?
+    public let place: String?
+    public let permalink: String?
+    public let isSlackTodo: Bool
+    public let isWaiting: Bool
+    public let problem: String?
+
+    public init(
+        author: String?, place: String?, permalink: String?, isSlackTodo: Bool = false,
+        isWaiting: Bool = false, problem: String? = nil
+    ) {
+        self.author = author
+        self.place = place
+        self.permalink = permalink
+        self.isSlackTodo = isSlackTodo
+        self.isWaiting = isWaiting
+        self.problem = problem
+    }
+}
+
+public struct Refusal: Sendable, Equatable {
+    public let title: String
+    public let reason: String
 }
 
 public struct MeetingInfo: Sendable, Equatable {

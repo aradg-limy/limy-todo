@@ -15,7 +15,7 @@ final class AppModel {
     private(set) var connection = Connection.starting
     private(set) var now = Date.now
     private(set) var actionError: String?
-    private(set) var refusals: [LinearRefusal] = []
+    private(set) var refusals: [Refusal] = []
     var screen = Screen.today
     var draft = ""
     var search: String?
@@ -35,6 +35,7 @@ final class AppModel {
     }
     var focusRequest = 0
 
+    let slack: SlackConnector
     let linear: LinearConnector
     let calendar: CalendarConnector
     @ObservationIgnored var onShortcutChange: (() -> Void)?
@@ -45,18 +46,29 @@ final class AppModel {
     @ObservationIgnored private var last: Task<Void, Never>?
     @ObservationIgnored private var adding: (title: String, id: UUID)?
 
-    init(store: TodoStore, transport: @escaping LinearClient.Transport = LinearClient.network) {
+    init(
+        store: TodoStore, vault: Vault = Vault(),
+        transport: @escaping LinearClient.Transport = LinearClient.network,
+        openSocket: @escaping SlackConnector.OpenSocket = { SlackWebSocket($0) }
+    ) {
         self.store = store
-        self.linear = LinearConnector(store: store, transport: transport)
+        self.slack = SlackConnector(
+            store: store, vault: vault, transport: transport, openSocket: openSocket)
+        self.linear = LinearConnector(store: store, vault: vault, transport: transport)
         self.calendar = CalendarConnector(store: store)
         linear.onChange = { [weak self] in self?.start() }
         linear.onTrouble = { [weak self] in self?.calendar.notifier.trouble("Linear", $0) }
-        linear.onRefusal = { [weak self] refusal in
-            self?.refusals.removeAll { $0.title == refusal.title }
-            self?.refusals.append(refusal)
-            self?.calendar.notifier.refused(refusal)
-        }
+        linear.onRefusal = { [weak self] in self?.refused($0) }
+        slack.onChange = { [weak self] in self?.start() }
+        slack.onTrouble = { [weak self] in self?.calendar.notifier.trouble("Slack", $0) }
+        slack.onRefusal = { [weak self] in self?.refused($0) }
         calendar.onChange = { [weak self] in self?.start() }
+    }
+
+    private func refused(_ refusal: Refusal) {
+        refusals.removeAll { $0.title == refusal.title }
+        refusals.append(refusal)
+        calendar.notifier.refused(refusal)
     }
 
     var open: [Todo] { filtered(.open) }
@@ -72,9 +84,12 @@ final class AppModel {
     }
     var doneTodos: [Todo] { done.filter { $0.source != .meeting } }
     var hasNothingLeft: Bool { !open.contains { !hasEnded($0) } }
-    var waitingChanges: Int { snapshot.todos.count { $0.issue?.isWaiting == true } }
+    func waitingChanges(_ source: Source) -> Int {
+        snapshot.todos.count { $0.source == source && $0.isWaiting }
+    }
     func hasEnded(_ todo: Todo) -> Bool { todo.meeting.map { $0.endsAt <= now } ?? false }
     var mine: [Todo] { open.filter { $0.source == .mine } }
+    var messages: [Todo] { open.filter { $0.source == .slack } }
     var activeIssues: [Todo] { issues.filter { $0.issue?.isActive == true } }
     var backlogIssues: [Todo] { issues.filter { $0.issue?.isActive != true } }
     var badge: Int {
@@ -103,7 +118,9 @@ final class AppModel {
         let text = search?.trimmingCharacters(in: .whitespaces) ?? ""
         return snapshot.todos.filter {
             $0.status == status && (text.isEmpty || $0.title.localizedStandardContains(text)
-                || $0.issue?.identifier.localizedStandardContains(text) == true)
+                || $0.issue?.identifier.localizedStandardContains(text) == true
+                || $0.message?.author?.localizedStandardContains(text) == true
+                || $0.message?.place?.localizedStandardContains(text) == true)
         }
     }
 
@@ -178,6 +195,7 @@ final class AppModel {
             revision += 1
             start()
             linear.changed()
+            slack.changed()
             if calendar.isConnected { try? await calendar.remind() }
         }
     }

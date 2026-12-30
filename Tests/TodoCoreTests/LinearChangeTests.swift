@@ -26,8 +26,8 @@ import Testing
         try #require(try await store.load(now: now).todos.first)
     }
 
-    func send(_ sync: LinearSync, _ time: Date) async throws -> [LinearRefusal] {
-        let refusals = Mutex<[LinearRefusal]>([])
+    func send(_ sync: LinearSync, _ time: Date) async throws -> [Refusal] {
+        let refusals = Mutex<[Refusal]>([])
         try await sync.sendChanges(now: time) { refusal in refusals.withLock { $0.append(refusal) } }
         return refusals.withLock { $0 }
     }

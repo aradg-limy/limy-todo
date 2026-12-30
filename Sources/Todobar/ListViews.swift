@@ -28,6 +28,10 @@ struct TodayView: View {
                     heading("Meetings", count: model.meetings.count)
                     ForEach(model.meetings) { TodoRow(model: model, todo: $0) }
                 }
+                if !model.messages.isEmpty {
+                    heading("Slack", count: model.messages.count)
+                    ForEach(model.messages) { TodoRow(model: model, todo: $0) }
+                }
                 if !model.activeIssues.isEmpty {
                     heading("Linear", count: model.activeIssues.count)
                     ForEach(model.activeIssues) { TodoRow(model: model, todo: $0) }
@@ -120,7 +124,7 @@ struct TodoRow: View {
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(subtitle).font(.system(size: 13)).foregroundStyle(Theme.soft)
-                        if let problem = todo.issue?.problem {
+                        if let problem = todo.problem {
                             Text(problem).font(.system(size: 13)).foregroundStyle(Theme.accent)
                                 .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -152,6 +156,11 @@ struct TodoRow: View {
             let end = meeting.endsAt.formatted(date: .omitted, time: .shortened)
             return "\(start) to \(end)" + (meeting.answered ? "" : ", not answered")
         }
+        if let message = todo.message {
+            if message.isWaiting { return "Not sent to Slack yet" }
+            let origin = [message.author, message.place].compactMap { $0 }.joined(separator: ", ")
+            return origin.isEmpty ? "Slack to-do" : origin
+        }
         if let issue = todo.issue {
             if issue.isWaiting { return "\(issue.identifier), not sent to Linear yet" }
             let owner = issue.assignedToMe ? "" : ", " + (issue.assigneeName.map { "assigned to " + $0 } ?? "unassigned")
@@ -180,6 +189,13 @@ struct TodoRow: View {
         .frame(height: 34)
     }
 
+    private func openMessage(_ link: String) {
+        guard let url = URL(string: link), url.scheme == "https",
+            url.host()?.hasSuffix(".slack.com") == true
+        else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     private func open(_ issue: IssueInfo) {
         guard let url = URL(string: issue.url), url.scheme == "https", url.host() == "linear.app"
         else { return }
@@ -201,7 +217,7 @@ struct TodoRow: View {
                 } else if todo.meeting == nil, todo.issue?.assignedToMe != false || todo.status == .snoozed {
                     ChipButton(title: "Back to open") { model.reopen(todo) }
                 }
-                if todo.issue == nil, todo.meeting == nil {
+                if todo.source == .mine {
                     ChipButton(title: "Delete") { model.remove(todo) }
                 } else if !isDone {
                     ChipButton(title: "Not relevant") { model.remove(todo) }
@@ -209,6 +225,9 @@ struct TodoRow: View {
             }
             if let issue = todo.issue {
                 ChipButton(title: "Open in Linear") { open(issue) }
+            }
+            if let link = todo.message?.permalink {
+                ChipButton(title: "Open in Slack") { openMessage(link) }
             }
             if model.snoozing == todo.id {
                 HStack(spacing: 6) {
@@ -229,14 +248,14 @@ struct RemovedView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(model.removed.isEmpty ? "Nothing removed."
-                : "Your own todos are kept for 30 days. Hidden Linear issues stay here while they are yours.")
+                : "Your own todos are kept for 30 days. Hidden Slack and Linear items stay here while they are open there.")
                 .foregroundStyle(Theme.soft).padding(10)
             ForEach(model.removed) { todo in
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(todo.title)
-                        if let issue = todo.issue {
-                            Text(issue.identifier).font(.system(size: 13)).foregroundStyle(Theme.soft)
+                        if let detail = todo.issue?.identifier ?? todo.message?.author {
+                            Text(detail).font(.system(size: 13)).foregroundStyle(Theme.soft)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -256,8 +275,8 @@ struct SettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             section("Sources")
-            line("Slack", "Coming later")
-            LinearSettings(linear: model.linear, waiting: model.waitingChanges)
+            SlackSettings(slack: model.slack, waiting: model.waitingChanges(.slack))
+            LinearSettings(linear: model.linear, waiting: model.waitingChanges(.linear))
             CalendarSettings(calendar: model.calendar)
             section("General")
             HStack {
@@ -394,5 +413,72 @@ struct CalendarSettings: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+    }
+}
+
+struct SlackSettings: View {
+    @Bindable var slack: SlackConnector
+    let waiting: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Slack")
+                    Text(waiting == 0 ? slack.summary : "\(slack.summary). \(waiting) not sent yet.")
+                        .font(.system(size: 13)).foregroundStyle(Theme.soft)
+                }
+                Spacer()
+                if slack.isConnected {
+                    ChipButton(title: "Disconnect") { Task { await slack.disconnect() } }
+                } else if slack.state == .needsKeychain {
+                    ChipButton(title: "Try again") { Task { await slack.start() } }
+                }
+            }
+            if slack.isConnected {
+                HStack {
+                    Text("Save messages marked with")
+                    Spacer()
+                    Picker("Save messages marked with", selection: $slack.emoji) {
+                        ForEach(SaveEmoji.choices) { Text($0.symbol).tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                Text("Only messages you mark from now on are added.")
+                    .font(.system(size: 13)).foregroundStyle(Theme.soft)
+                if !slack.hasTodos {
+                    Text("Slack's own to-dos aren't available in this workspace.")
+                        .font(.system(size: 13)).foregroundStyle(Theme.soft)
+                }
+            }
+            if slack.state == .badKey || slack.needsAppToken
+                || (!slack.isConnected && slack.state != .needsKeychain) {
+                if !slack.needsOnlyAppToken {
+                    token("User token, starts with xoxp-", $slack.userDraft)
+                }
+                HStack(spacing: 6) {
+                    token("App token, starts with xapp-", $slack.appDraft)
+                    ChipButton(title: slack.state == .connecting ? "Checking" : "Connect") {
+                        Task { await slack.connect() }
+                    }
+                }
+            }
+            if let problem = slack.connectProblem {
+                Text(problem).font(.system(size: 13)).foregroundStyle(Theme.accent)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+    }
+
+    private func token(_ name: String, _ text: Binding<String>) -> some View {
+        SecureField(name, text: text, prompt: Text(name).foregroundStyle(Theme.soft))
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(Theme.field, in: .rect(cornerRadius: 8))
+            .onSubmit { Task { await slack.connect() } }
     }
 }

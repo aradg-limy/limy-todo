@@ -19,7 +19,7 @@ struct PanelView: View {
             }
             ForEach(model.refusals.suffix(3), id: \.title) { warning("\($0.title). \($0.reason)") }
             if model.refusals.count > 3 {
-                warning("\(model.refusals.count - 3) more changes weren't made in Linear.")
+                warning("\(model.refusals.count - 3) more changes weren't made.")
             }
             ScrollView {
                 Group {
@@ -136,7 +136,8 @@ struct PanelView: View {
         switch source {
         case .linear: "Hidden here. Linear is unchanged."
         case .meeting: "Hidden here. Your calendar is unchanged."
-        case .mine, .slack: "Deleted"
+        case .slack: "Hidden here. Slack is unchanged."
+        case .mine: "Deleted"
         }
     }
 
@@ -150,6 +151,11 @@ struct PanelView: View {
         case .needsKeychain, .badKey, .failing: return "Linear: " + model.linear.summary
         case .off, .connecting, .working: break
         }
+        switch model.slack.state {
+        case .needsKeychain, .badKey, .failing: return "Slack: " + model.slack.summary
+        case .off, .connecting, .working: break
+        }
+        if let text = model.slack.liveProblem, model.slack.isConnected { return text }
         switch model.calendar.state {
         case .failing(let text): return text
         case .denied where model.calendar.needsAttention: return model.calendar.summary
@@ -160,7 +166,9 @@ struct PanelView: View {
     private var sourceStatus: String {
         if let problem { return problem }
         if model.linear.state == .connecting { return "Connecting to Linear" }
-        let times = [model.linear.lastSuccess, model.calendar.lastSuccess].compactMap { $0 }
+        if model.slack.state == .connecting { return "Connecting to Slack" }
+        let times = [model.linear.lastSuccess, model.calendar.lastSuccess, model.slack.lastSuccess]
+            .compactMap { $0 }
         guard let oldest = times.min() else { return "Saved on this Mac" }
         return "Synced " + oldest.formatted(date: .omitted, time: .shortened)
     }
@@ -186,10 +194,11 @@ struct PanelView: View {
     }
 
     private func message(_ pending: PendingAction) -> String {
-        let isWaiting = model.snapshot.todos.first { $0.id == pending.todoID }?.issue?.isWaiting == true
+        let isWaiting = model.snapshot.todos.first { $0.id == pending.todoID }?.isWaiting == true
+        let place = pending.source == .slack ? "Slack" : "Linear"
         return switch pending.status {
-        case .done where isWaiting: "Marking done in Linear"
-        case .open where isWaiting: "Reopening in Linear"
+        case .done where isWaiting: "Marking done in \(place)"
+        case .open where isWaiting: "Reopening in \(place)"
         case .done: "Done"
         case .removed: removedMessage(pending.source)
         case .snoozed: "Snoozed"

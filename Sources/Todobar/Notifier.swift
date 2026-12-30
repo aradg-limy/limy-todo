@@ -65,7 +65,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.add(UNNotificationRequest(identifier: "trouble-\(source)", content: content, trigger: nil))
     }
 
-    func refused(_ refusal: LinearRefusal) {
+    func refused(_ refusal: Refusal) {
         guard Self.isAvailable else { return }
         let content = UNMutableNotificationContent()
         content.title = refusal.title

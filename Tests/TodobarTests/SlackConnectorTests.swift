@@ -1,0 +1,248 @@
+import Foundation
+import Observation
+import Synchronization
+import Testing
+import TodoCore
+@testable import Todobar
+
+final class QuietSocket: SlackSocket {
+    private let stream: AsyncThrowingStream<String, any Error>
+    private let feed: AsyncThrowingStream<String, any Error>.Continuation
+    init() { (stream, feed) = AsyncThrowingStream.makeStream(of: String.self) }
+    func push(_ text: String) { feed.yield(text) }
+    func receive() async throws -> String {
+        for try await text in stream { return text }
+        throw URLError(.networkConnectionLost)
+    }
+    func send(_ text: String) async throws {}
+    func ping(_ onAnswer: @escaping @Sendable () -> Void) { onAnswer() }
+    func close() { feed.finish() }
+}
+
+final class LiveSlack: Sendable {
+    let sockets = Mutex<[QuietSocket]>([])
+    let errors = Mutex<[String: String]>([:])
+    let calls = Mutex<[String]>([])
+    let isOffline = Mutex(false)
+    let messageDelay = Mutex(Duration.zero)
+    let marks = Mutex<[String: String]>([:])
+
+    var transport: LinearClient.Transport {
+        { [self] request in
+            let method = request.url?.lastPathComponent ?? ""
+            calls.withLock { $0.append(method) }
+            if isOffline.withLock({ $0 }) { throw URLError(.notConnectedToInternet) }
+            if method == "reactions.get" { try await Task.sleep(for: messageDelay.withLock { $0 }) }
+            let marked = marks.withLock { $0 }
+            func message(_ ts: String) -> [String: Any] {
+                [
+                    "ts": ts, "text": "Send the report", "user": "U2",
+                    "reactions": marked[ts].map { [["name": $0, "users": ["U1"]]] } ?? [],
+                ]
+            }
+            let form = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+            let wanted = form.split(separator: "&").first { $0.hasPrefix("timestamp=") }?.dropFirst(10)
+            var body: [String: Any] = switch method {
+            case "auth.test": ["user_id": "U1", "team_id": "T1", "team": "Sample"]
+            case "apps.connections.open": ["url": "wss://wss-primary.slack.com/link"]
+            case "todos.list": ["todos": []]
+            case "reactions.list": [
+                "items": marked.keys.map { ["type": "message", "channel": "C1", "message": message($0)] as [String: Any] }
+            ]
+            case "reactions.get": ["message": message(String(wanted ?? ""))]
+            case "chat.getPermalink": ["permalink": "https://sample.slack.com/archives/C1/p1"]
+            case "users.info": ["user": ["name": "dana"]]
+            case "conversations.info": ["channel": ["name": "product"]]
+            default: ["ok": false, "error": "unknown_method"]
+            }
+            if let error = errors.withLock({ $0[method] }) { body = ["ok": false, "error": error] }
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (try JSONSerialization.data(withJSONObject: ["ok": true].merging(body) { $1 }), response)
+        }
+    }
+
+    var open: SlackConnector.OpenSocket {
+        { [self] _ in
+            let socket = QuietSocket()
+            sockets.withLock { $0.append(socket) }
+            socket.push(#"{"type":"hello"}"#)
+            return socket
+        }
+    }
+
+    func count(_ method: String) -> Int { calls.withLock { $0.count { $0 == method } } }
+
+    func react(_ kind: String, _ emoji: String, _ person: String, _ at: String, ts: String = "1.1") {
+        if person == "U1" { marks.withLock { $0[ts] = kind == "reaction_added" ? emoji : nil } }
+        sockets.withLock { $0.last }?.push(
+            #"{"type":"events_api","envelope_id":"e","payload":{"event":{"type":"\#(kind)","user":"\#(person)","reaction":"\#(emoji)","event_ts":"\#(at)","item":{"type":"message","channel":"C1","ts":"\#(ts)"}}}}"#)
+    }
+}
+
+final class SavedSecrets: Sendable {
+    let value: Mutex<Secrets>
+    init(_ secrets: Secrets) { value = Mutex(secrets) }
+
+    var vault: Vault {
+        Vault(
+            read: { [self] in
+                try await Task.sleep(for: .milliseconds(30))
+                return value.withLock { $0 }
+            },
+            write: { [self] new in
+                try await Task.sleep(for: .milliseconds(30))
+                value.withLock { $0 = new }
+            })
+    }
+}
+
+extension AppModelTests {
+    nonisolated static let tokens = SlackTokens(user: "sample", app: "sample")
+
+    @Test func aMarkedMessageShowsUpLive() async throws {
+        let slack = LiveSlack()
+        try await with(slack.transport, slack.open) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive && model.slack.state == .working })
+            let mark = model.slack.emoji
+            slack.react("reaction_added", "tada", "U1", "10.1")
+            slack.react("reaction_added", mark, "U9", "10.2")
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(model.messages.isEmpty)
+            slack.react("reaction_added", mark, "U1", "10.3")
+            #expect(await eventually { model.messages.first?.title == "Send the report" })
+            #expect(model.badge == 1)
+            let scans = slack.count("reactions.list")
+            slack.react("reaction_removed", mark, "U1", "20.1")
+            #expect(await eventually { model.messages.isEmpty })
+            #expect(slack.count("reactions.list") == scans)
+            slack.sockets.withLock { $0.last }?.close()
+            #expect(await eventually { slack.sockets.withLock { $0.count } == 2 && model.slack.isLive })
+            await model.slack.stop()
+        }
+    }
+
+    @Test func aMarkMadeWhileBusyShowsUpAtOnce() async throws {
+        let slack = LiveSlack()
+        try await with(slack.transport, slack.open) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.isLive && model.slack.state == .working })
+            try await Task.sleep(for: .milliseconds(500))
+            slack.messageDelay.withLock { $0 = .milliseconds(500) }
+            slack.react("reaction_added", model.slack.emoji, "U1", "10.1")
+            try await Task.sleep(for: .milliseconds(200))
+            slack.react("reaction_added", model.slack.emoji, "U1", "10.2", ts: "2.2")
+            #expect(await eventually { model.messages.count == 2 })
+            await model.slack.stop()
+        }
+    }
+
+    @Test func aBrokenTodoListDoesNotStopMarks() async throws {
+        let slack = LiveSlack()
+        slack.errors.withLock { $0["todos.list"] = "internal_error" }
+        try await with(slack.transport, slack.open) { model, _ in
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.state == .failing("Slack's to-do list can't be loaded") })
+            #expect(slack.count("reactions.list") > 0)
+            await model.slack.stop()
+        }
+    }
+
+    @Test func onlyARealRefusalBlamesTheAppToken() async throws {
+        for (problem, isRefused) in [("internal_error", false), ("invalid_auth", true)] {
+            let slack = LiveSlack()
+            slack.errors.withLock { $0["apps.connections.open"] = problem }
+            try await with(slack.transport, slack.open) { model, _ in
+                model.slack.begin(Self.tokens)
+                #expect(await eventually {
+                    model.slack.state == .working && slack.count("apps.connections.open") > 0
+                })
+                try await Task.sleep(for: .milliseconds(200))
+                #expect(model.slack.needsAppToken == isRefused)
+                #expect(model.slack.needsAttention == isRefused)
+                await model.slack.stop()
+            }
+        }
+    }
+
+    @Test func aLongFailureIsShownInTheMenuBar() async throws {
+        let slack = LiveSlack()
+        slack.isOffline.withLock { $0 = true }
+        try await with(slack.transport, slack.open) { model, _ in
+            model.slack.patience = 0.1
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.failingSince != nil })
+            #expect(!model.slack.needsAttention)
+            try await Task.sleep(for: .milliseconds(200))
+            let isNoticed = Mutex(false)
+            withObservationTracking { _ = model.slack.needsAttention } onChange: {
+                isNoticed.withLock { $0 = true }
+            }
+            model.slack.begin(Self.tokens)
+            #expect(await eventually { model.slack.needsAttention })
+            #expect(isNoticed.withLock { $0 })
+            await model.slack.stop()
+        }
+    }
+
+    @Test func aNewAppTokenKeepsTheTodos() async throws {
+        let slack = LiveSlack()
+        let saved = SavedSecrets(Secrets(linear: "a", slack: SlackTokens(user: "xoxp-sample", app: "xapp-sample")))
+        try await with(slack.transport, slack.open, saved.vault) { model, _ in
+            await model.slack.start()
+            #expect(await eventually { model.slack.isLive })
+            slack.react("reaction_added", model.slack.emoji, "U1", "10.1")
+            #expect(await eventually { model.messages.count == 1 })
+            slack.errors.withLock { $0["apps.connections.open"] = "invalid_auth" }
+            slack.sockets.withLock { $0.last }?.close()
+            #expect(await eventually { model.slack.needsOnlyAppToken })
+            slack.errors.withLock { $0 = [:] }
+            model.slack.appDraft = "xapp-newer"
+            await model.slack.connect()
+            #expect(model.slack.connectProblem == nil)
+            #expect(await eventually { model.slack.isLive && !model.slack.needsAppToken })
+            #expect(saved.value.withLock { $0.slack } == SlackTokens(user: "xoxp-sample", app: "xapp-newer"))
+            #expect(model.messages.count == 1)
+            await model.slack.disconnect()
+            #expect(await eventually { model.messages.isEmpty })
+            #expect(model.slack.state == .off)
+            #expect(saved.value.withLock { $0.linear } == "a")
+            #expect(saved.value.withLock { $0.slack } == nil)
+        }
+    }
+
+    @Test func disconnectingWithoutTheDatabaseCanBeRetried() async throws {
+        let slack = LiveSlack()
+        let saved = SavedSecrets(Secrets(linear: nil, slack: SlackTokens(user: "xoxp-sample", app: "xapp-sample")))
+        let connector = SlackConnector(
+            store: TodoStore(socketPath: "/nonexistent", database: "none", timeout: .milliseconds(300)),
+            vault: saved.vault, transport: slack.transport, openSocket: slack.open)
+        await connector.start()
+        await connector.disconnect()
+        #expect(connector.isConnected)
+        #expect(connector.connectProblem != nil)
+        #expect(saved.value.withLock { $0.slack } != nil)
+        await connector.stop()
+    }
+
+    @Test func aKeySavedByAnotherCopyIsKept() async throws {
+        let saved = SavedSecrets(Secrets(linear: "a", slack: nil))
+        let running = saved.vault
+        _ = try await running.load()
+        try await saved.vault.change { $0.slack = Self.tokens }
+        try await running.change { $0.linear = "b" }
+        #expect(saved.value.withLock { $0.linear } == "b")
+        #expect(saved.value.withLock { $0.slack } == Self.tokens)
+    }
+
+    @Test func savingOneKeyKeepsTheOther() async throws {
+        let saved = SavedSecrets(Secrets(linear: "a", slack: nil))
+        let vault = saved.vault
+        async let first: Void = vault.change { $0.linear = "b" }
+        async let second: Void = vault.change { $0.slack = Self.tokens }
+        _ = try await (first, second)
+        #expect(saved.value.withLock { $0.linear } == "b")
+        #expect(saved.value.withLock { $0.slack } == Self.tokens)
+    }
+}

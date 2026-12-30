@@ -95,20 +95,28 @@ public final class TodoStore: Sendable {
                 """
                 select t.id, t.source, t.title, t.status, t.snoozed_until, t.created_at, t.closed_at,
                        t.planned, to_jsonb(l)::text, c.todo_id is not null, to_jsonb(m)::text, m.starts_at,
-                       m.ends_at
+                       m.ends_at, to_jsonb(s)::text, d.todo_id is not null
                 from todos t
                 left join linear_issues l on l.todo_id = t.id
                 left join linear_changes c on c.todo_id = t.id
                 left join meetings m on m.todo_id = t.id
+                left join slack_items s on s.todo_id = t.id
+                left join slack_changes d on d.todo_id = t.id
                 where (t.status in ('open', 'snoozed', 'removed')
-                       or (t.status = 'done' and (t.closed_at >= \(today) or c.todo_id is not null)))
+                       or (t.status = 'done' and (t.closed_at >= \(today) or c.todo_id is not null
+                                                 or d.todo_id is not null)))
                   and (l.todo_id is null or l.in_scope)
+                  and (s.todo_id is null or s.in_scope)
+                  and not (t.status = 'removed' and s.todo_id is not null
+                           and (s.is_missing or (s.todo_ref is null and not exists (
+                             select 1 from slack_marks k
+                             where k.channel = s.channel and k.ts = s.ts and k.active))))
                   and (m.todo_id is null or (m.starts_at < \(tomorrow) and m.ends_at > \(today)))
                 order by t.created_at, t.id
                 """, logger: logger)
             for try await row in rows.decode(
                 (UUID, String, String, String, Date?, Date, Date?,
-                 Bool, String?, Bool, String?, Date?, Date?).self) {
+                 Bool, String?, Bool, String?, Date?, Date?, String?, Bool).self) {
                 guard let source = Source(rawValue: row.1), let status = Status(rawValue: row.3) else {
                     throw StoreError.unreadable("todo \(row.0)")
                 }
@@ -123,7 +131,8 @@ public final class TodoStore: Sendable {
                 snapshot.todos.append(Todo(
                     id: row.0, source: source, title: row.2, status: status,
                     snoozedUntil: row.4, createdAt: row.5, closedAt: row.6,
-                    planned: row.7, issue: issue, meeting: meeting))
+                    planned: row.7, issue: issue, meeting: meeting,
+                    message: try row.13.map { try MessageRow.decode($0).info(isWaiting: row.14) }))
             }
             let pending = try await client.query(
                 """
@@ -190,7 +199,8 @@ public final class TodoStore: Sendable {
                 closed_at = u.previous_closed_at
             from undone u join old on old.id = u.todo_id
             where t.id = u.todo_id
-            returning t.id, queue_linear_change(t.id, old.status, t.status, \(sending), false)
+            returning t.id, queue_linear_change(t.id, old.status, t.status, \(sending), false),
+              queue_slack_change(t.id, old.status, t.status, \(sending), false)
             """)
     }
 
@@ -204,6 +214,13 @@ public final class TodoStore: Sendable {
             """)
         let old = now.addingTimeInterval(-30 * 86400)
         try await run("delete from todos where status = 'removed' and source = 'mine' and closed_at < \(old)")
+        try await run("delete from todos where status = 'done' and source = 'slack' and closed_at < \(old)")
+        try await run(
+            """
+            update todos set title = 'Slack message'
+            where status = 'removed' and source = 'slack' and closed_at < \(old)
+              and title <> 'Slack message'
+            """)
     }
 
     private func change(_ id: UUID, to status: Status, until: Date?, now: Date) async throws -> Bool {
@@ -234,7 +251,8 @@ public final class TodoStore: Sendable {
             update todos t
             set status = \(status.rawValue), snoozed_until = \(until), closed_at = \(closed)
             from old where t.id = old.id
-            returning t.id, queue_linear_change(t.id, old.status, t.status, \(expires), \(cancelOnly))
+            returning t.id, queue_linear_change(t.id, old.status, t.status, \(expires), \(cancelOnly)),
+              queue_slack_change(t.id, old.status, t.status, \(expires), \(cancelOnly))
             """)
     }
 
@@ -351,5 +369,19 @@ private struct MeetingRow: Decodable {
 
     static func decode(_ text: String) throws -> MeetingRow {
         try JSONDecoder().decode(MeetingRow.self, from: Data(text.utf8))
+    }
+}
+
+private struct MessageRow: Decodable {
+    let author, place, permalink, todo_ref, problem: String?
+
+    static func decode(_ text: String) throws -> MessageRow {
+        try JSONDecoder().decode(MessageRow.self, from: Data(text.utf8))
+    }
+
+    func info(isWaiting: Bool) -> MessageInfo {
+        MessageInfo(
+            author: author, place: place, permalink: permalink, isSlackTodo: todo_ref != nil,
+            isWaiting: isWaiting, problem: problem)
     }
 }

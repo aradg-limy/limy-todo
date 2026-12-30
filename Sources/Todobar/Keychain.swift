@@ -1,8 +1,10 @@
 import Foundation
 import Security
+import TodoCore
 
 nonisolated struct Secrets: Codable, Sendable {
     var linear: String?
+    var slack: SlackTokens?
 }
 
 nonisolated struct KeychainError: Error {
