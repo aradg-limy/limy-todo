@@ -25,6 +25,7 @@ final class LiveSlack: Sendable {
     let calls = Mutex<[String]>([])
     let isOffline = Mutex(false)
     let messageDelay = Mutex(Duration.zero)
+    let loginDelay = Mutex(Duration.zero)
     let marks = Mutex<[String: String]>([:])
 
     var transport: LinearClient.Transport {
@@ -32,6 +33,7 @@ final class LiveSlack: Sendable {
             let method = request.url?.lastPathComponent ?? ""
             calls.withLock { $0.append(method) }
             if isOffline.withLock({ $0 }) { throw URLError(.notConnectedToInternet) }
+            if method == "auth.test" { try await Task.sleep(for: loginDelay.withLock { $0 }) }
             if method == "reactions.get" { try await Task.sleep(for: messageDelay.withLock { $0 }) }
             let marked = marks.withLock { $0 }
             func message(_ ts: String) -> [String: Any] {
@@ -150,7 +152,9 @@ extension AppModelTests {
     }
 
     @Test func onlyARealRefusalBlamesTheAppToken() async throws {
-        for (problem, isRefused) in [("internal_error", false), ("invalid_auth", true)] {
+        for (problem, isRefused) in [
+            ("internal_error", false), ("invalid_auth", true), ("not_allowed_token_type", true),
+        ] {
             let slack = LiveSlack()
             slack.errors.withLock { $0["apps.connections.open"] = problem }
             try await with(slack.transport, slack.open) { model, _ in
@@ -209,6 +213,50 @@ extension AppModelTests {
             #expect(model.slack.state == .off)
             #expect(saved.value.withLock { $0.linear } == "a")
             #expect(saved.value.withLock { $0.slack } == nil)
+        }
+    }
+
+    @Test func aFailedConnectSavesNothingAndSaysWhy() async throws {
+        for (problem, text) in [
+            ("internal_error", "Slack couldn't be reached. Try again."),
+            ("missing_scope", "Slack didn't accept the app token."),
+        ] {
+            let slack = LiveSlack()
+            slack.errors.withLock { $0["apps.connections.open"] = problem }
+            let saved = SavedSecrets(Secrets(linear: "a", slack: nil))
+            try await with(slack.transport, slack.open, saved.vault) { model, _ in
+                model.slack.userDraft = "xoxp-sample"
+                model.slack.appDraft = "xapp-sample"
+                await model.slack.connect()
+                #expect(model.slack.connectProblem == text)
+                #expect(model.slack.state == .off)
+                #expect(saved.value.withLock { $0.slack } == nil)
+                await model.slack.stop()
+            }
+        }
+    }
+
+    @Test func aFailedConnectKeepsANewerRefusal() async throws {
+        let slack = LiveSlack()
+        let saved = SavedSecrets(
+            Secrets(linear: nil, slack: SlackTokens(user: "xoxp-sample", app: "xapp-sample")))
+        slack.errors.withLock { $0["apps.connections.open"] = "invalid_auth" }
+        try await with(slack.transport, slack.open, saved.vault) { model, _ in
+            await model.slack.start()
+            #expect(await eventually { model.slack.needsOnlyAppToken && model.slack.state == .working })
+            slack.errors.withLock {
+                $0["auth.test"] = "token_revoked"
+                $0["todos.list"] = "token_revoked"
+            }
+            slack.loginDelay.withLock { $0 = .milliseconds(800) }
+            model.slack.appDraft = "xapp-newer"
+            async let connecting: Void = model.slack.connect()
+            try await Task.sleep(for: .milliseconds(200))
+            model.slack.sync()
+            await connecting
+            #expect(model.slack.state == .badKey)
+            #expect(!model.slack.needsOnlyAppToken)
+            await model.slack.stop()
         }
     }
 

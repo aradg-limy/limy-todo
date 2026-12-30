@@ -17,41 +17,35 @@ struct SlackChange: Sendable, Decodable {
     let ref: String
     let title: String
     let attempts: Int
+    let isSent: Bool
 }
 
 extension TodoStore {
     public func record(_ reaction: SlackReaction, onlyIfKnown: Bool = false) async throws {
-        var queries: [PostgresQuery] = [
+        try await run(
             """
-            insert into slack_marks (channel, ts, emoji, active, changed_at, needs_todo)
-            select \(reaction.channel), \(reaction.ts), \(reaction.emoji), \(reaction.isAdded),
-                   \(reaction.at), \(reaction.isAdded)
-            where not \(onlyIfKnown) or exists (
-              select 1 from slack_marks
-              where channel = \(reaction.channel) and ts = \(reaction.ts) and emoji = \(reaction.emoji))
-            on conflict (channel, ts, emoji) do update
-            set active = excluded.active, changed_at = excluded.changed_at, is_old = false,
-                needs_todo = excluded.active
-                  and (slack_marks.needs_todo or not slack_marks.active or slack_marks.is_old)
-            where excluded.changed_at > slack_marks.changed_at
-            """
-        ]
-        if !reaction.isAdded {
-            queries.append(
-                """
-                delete from todos t using slack_items i
-                where i.todo_id = t.id and i.channel = \(reaction.channel) and i.ts = \(reaction.ts)
-                  and i.todo_ref is null and t.status in ('open', 'snoozed')
-                  and exists (
-                    select 1 from slack_marks m
-                    where m.channel = i.channel and m.ts = i.ts and m.emoji = \(reaction.emoji)
-                      and not m.active)
-                  and not exists (
-                    select 1 from slack_marks m
-                    where m.channel = i.channel and m.ts = i.ts and m.active and not m.is_old)
-                """)
-        }
-        try await perform(queries)
+            with changed as (
+              insert into slack_marks (channel, ts, emoji, active, changed_at, needs_todo)
+              select \(reaction.channel), \(reaction.ts), \(reaction.emoji), \(reaction.isAdded),
+                     \(reaction.at), \(reaction.isAdded)
+              where not \(onlyIfKnown) or exists (
+                select 1 from slack_marks
+                where channel = \(reaction.channel) and ts = \(reaction.ts)
+                  and emoji = \(reaction.emoji))
+              on conflict (channel, ts, emoji) do update
+              set active = excluded.active, changed_at = excluded.changed_at, is_old = false,
+                  needs_todo = excluded.active
+              where excluded.changed_at > slack_marks.changed_at
+              returning channel, ts, emoji, active
+            )
+            delete from todos t using slack_items i, changed c
+            where not c.active and i.todo_id = t.id and i.channel = c.channel and i.ts = c.ts
+              and i.todo_ref is null and t.status in ('open', 'snoozed')
+              and not exists (
+                select 1 from slack_marks m
+                where m.channel = c.channel and m.ts = c.ts and m.emoji <> c.emoji
+                  and m.active and not m.is_old)
+            """)
     }
 
     func applyMarks(_ found: Set<SlackMarkKey>, emoji: String, at start: Double) async throws {
@@ -59,17 +53,18 @@ extension TodoStore {
         try await perform([
             """
             insert into slack_marks (channel, ts, emoji, active, changed_at, needs_todo, is_old)
-            select x.channel, x.ts, \(emoji), true, case when k.is_known then \(start) else 0 end,
-                   k.is_known and not exists (
-                     select 1 from slack_items i join todos t on t.id = i.todo_id
-                     where i.channel = x.channel and i.ts = x.ts and t.status in ('done', 'removed')
-                       and (m.channel is null or t.closed_at >= to_timestamp(m.changed_at))),
-                   not k.is_known
+            select x.channel, x.ts, \(emoji), true, case when w.is_wanted then \(start) else 0 end,
+                   w.is_wanted, not k.is_known
             from jsonb_to_recordset(\(json)::text::jsonb) as x(channel text, ts text)
             cross join (
               select exists (select 1 from slack_scans where emoji = \(emoji)) as is_known) k
             left join slack_marks m
               on m.channel = x.channel and m.ts = x.ts and m.emoji = \(emoji)
+            cross join lateral (
+              select k.is_known and not exists (
+                select 1 from slack_items i join todos t on t.id = i.todo_id
+                where i.channel = x.channel and i.ts = x.ts and t.status in ('done', 'removed')
+                  and (m.channel is null or t.closed_at >= to_timestamp(m.changed_at))) as is_wanted) w
             on conflict (channel, ts, emoji) do update
             set active = true, changed_at = greatest(slack_marks.changed_at, excluded.changed_at),
                 needs_todo = excluded.needs_todo, is_old = excluded.is_old
@@ -215,13 +210,19 @@ extension TodoStore {
               select t.id, 'done', t.closed_at + make_interval(secs => \(Self.undoWindow))
               from linked l join todos t on t.id = l.todo_id
               where t.status = 'done' and not l.was_linked and to_timestamp(l.created) <= t.closed_at
+                and t.closed_at >= coalesce(
+                  (select last_success from source_health where source = 'slack'),
+                  '-infinity') - interval '2 minutes'
               returning todo_id
             )
             update todos t
             set status = 'open', closed_at = null,
                 title = case when t.title = 'Slack message' then l.title else t.title end
             from linked l
-            where t.id = l.todo_id and (t.status = 'done' or (t.status = 'removed' and l.was_linked))
+            where t.id = l.todo_id
+              and (t.status = 'done'
+                   or (t.status = 'removed'
+                       and (l.was_linked or to_timestamp(l.created) > t.closed_at)))
               and not exists (select 1 from kept k where k.todo_id = l.todo_id)
             """,
             """
@@ -312,7 +313,7 @@ extension TodoStore {
             """
             select jsonb_build_object(
               'todo', c.todo_id, 'token', c.token, 'goal', c.goal, 'ref', i.todo_ref,
-              'title', t.title, 'attempts', c.attempts)::text
+              'title', t.title, 'attempts', c.attempts, 'isSent', c.is_sent)::text
             from slack_changes c join slack_items i on i.todo_id = c.todo_id
             join todos t on t.id = c.todo_id
             where c.send_after <= \(now) and i.todo_ref is not null
@@ -334,6 +335,15 @@ extension TodoStore {
             """
             update slack_changes set is_sent = true
             where todo_id = \(change.todo) and token = \(change.token) returning todo_id
+            """)
+    }
+
+    func forgetSlackSending(_ change: SlackChange) async throws {
+        guard !change.isSent else { return }
+        try await run(
+            """
+            update slack_changes set is_sent = false
+            where todo_id = \(change.todo) and token = \(change.token)
             """)
     }
 

@@ -448,7 +448,7 @@ struct SlackSettings: View {
                 Text("Only messages you mark from now on are added.")
                     .font(.system(size: 13)).foregroundStyle(Theme.soft)
                 if !slack.hasTodos {
-                    Text("Slack's own to-dos aren't available in this workspace.")
+                    Text("Slack's own to-dos aren't available. Your workspace may not have them, or the Slack app wasn't given the to-do permissions.")
                         .font(.system(size: 13)).foregroundStyle(Theme.soft)
                 }
             }

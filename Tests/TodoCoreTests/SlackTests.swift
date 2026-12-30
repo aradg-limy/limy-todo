@@ -721,6 +721,166 @@ final class FakeSocket: SlackSocket {
         }
     }
 
+    @Test func aTodoReopenedInSlackIsNotCompletedAgain() async throws {
+        for status in ["completed", "snoozed"] {
+            try await with { store, slack, sync in
+                slack.state.withLock { $0.todos = [.init(id: "Td1", title: "A", status: status, key: key)] }
+                _ = try await sync.syncTodos(now: now)
+                try await store.record(mark())
+                try await sync.addMarkedMessages(now: now)
+                let id = try #require(try await todos(store).first?.id)
+                try await store.complete(id, now: after(10))
+                try await sync.sendChanges(now: after(30))
+                try await store.recordSuccess(.slack, now: after(3600))
+                slack.state.withLock { $0.todos[0].status = "pending" }
+                _ = try await sync.syncTodos(now: after(3700))
+                try await sync.sendChanges(now: after(3800))
+                #expect(try await todos(store).map(\.status) == [.open])
+                #expect(slack.calls("todos.update").isEmpty)
+            }
+        }
+    }
+
+    @Test func aRepeatedRemovalLeavesAReopenedTodoAlone() async throws {
+        try await with { store, _, sync in
+            try await store.record(mark())
+            try await sync.addMarkedMessages(now: now)
+            let id = try #require(try await todos(store).first?.id)
+            try await store.complete(id, now: after(10))
+            try await store.record(mark(false, 20))
+            try await store.reopen(id, now: after(30))
+            try await store.record(mark(false, 20))
+            #expect(try await todos(store).map(\.status) == [.open])
+        }
+    }
+
+    @Test func markingAgainWorksWhenEventsArriveOutOfOrder() async throws {
+        for hides in [true, false] {
+            try await with { store, _, sync in
+                try await store.record(mark())
+                try await sync.addMarkedMessages(now: now)
+                let id = try #require(try await todos(store).first?.id)
+                if hides { try await store.remove(id, now: after(5)) }
+                else { try await store.complete(id, now: after(5)) }
+                try await store.record(mark(true, 40))
+                try await store.record(mark(false, 30))
+                try await sync.addMarkedMessages(now: after(41))
+                #expect(try await todos(store).map(\.status) == [.open])
+            }
+        }
+    }
+
+    @Test func aLiveMarkCountsEvenAfterAScanSawIt() async throws {
+        try await with { store, slack, sync in
+            slack.state.withLock { $0.todos = [.init(id: "Td1", title: "A", key: key)] }
+            try await sync.scanMarks("pushpin", now: now)
+            _ = try await sync.syncTodos(now: now)
+            slack.state.withLock { $0.todos[0].status = "completed" }
+            _ = try await sync.syncTodos(now: after(60))
+            setMark(slack, true)
+            try await sync.scanMarks("pushpin", now: after(101))
+            #expect(try await todos(store).map(\.status) == [.done])
+            try await store.record(mark(true, 100))
+            try await sync.addMarkedMessages(now: after(102))
+            #expect(try await todos(store).map(\.status) == [.open])
+        }
+    }
+
+    @Test func reopeningADeletedTodoSaysWhyItFailed() async throws {
+        try await with { store, slack, sync in
+            slack.state.withLock { $0.todos = [.init(id: "Td1", title: "A")] }
+            _ = try await sync.syncTodos(now: now)
+            slack.state.withLock { $0.todos = [] }
+            _ = try await sync.syncTodos(now: after(60))
+            let id = try #require(try await todos(store).first?.id)
+            try await store.reopen(id, now: after(200))
+            let reasons = Mutex<[String]>([])
+            try await sync.sendChanges(now: after(211)) { refusal in reasons.withLock { $0.append(refusal.reason) } }
+            #expect(reasons.withLock { $0 } == ["This to-do no longer exists in Slack."])
+            #expect(try await todos(store).map(\.status) == [.done])
+        }
+    }
+
+    @Test func anUnsentTickCanBeTakenBack() async throws {
+        for isOffline in [true, false] {
+            try await with { store, slack, sync in
+                slack.state.withLock { $0.todos = [.init(id: "Td1", title: "A")] }
+                _ = try await sync.syncTodos(now: now)
+                let id = try #require(try await todos(store).first?.id)
+                try await store.complete(id, now: now)
+                slack.state.withLock {
+                    $0.isOffline = isOffline
+                    $0.errors["todos.update"] = "ratelimited"
+                }
+                await #expect(throws: (any Error).self) { try await sync.sendChanges(now: after(11)) }
+                try await store.reopen(id, now: after(30))
+                slack.state.withLock {
+                    $0.isOffline = false
+                    $0.errors = [:]
+                    $0.todos[0].status = "completed"
+                }
+                try await sync.sendChanges(now: after(600))
+                #expect(slack.state.withLock { $0.todos[0].status } == "completed")
+            }
+        }
+    }
+
+    @Test func savingAHiddenMessageLaterShowsIt() async throws {
+        for (created, status) in [(5000.0, Status.open), (2, .removed)] {
+            try await with { store, slack, sync in
+                try await store.record(mark())
+                try await sync.addMarkedMessages(now: now)
+                let id = try #require(try await todos(store).first?.id)
+                try await store.remove(id, now: after(5))
+                slack.state.withLock {
+                    $0.todos = [.init(id: "Td1", title: "A", key: key, created: at + created)]
+                }
+                _ = try await sync.syncTodos(now: after(5050))
+                #expect(try await todos(store).map(\.status) == [status])
+            }
+        }
+    }
+
+    @Test func markingALocallySnoozedTodoKeepsItSnoozed() async throws {
+        try await with { store, slack, sync in
+            slack.state.withLock { $0.todos = [.init(id: "Td1", title: "A", key: key)] }
+            _ = try await sync.syncTodos(now: now)
+            let id = try #require(try await todos(store).first?.id)
+            try await store.snooze(id, until: after(86400), now: now)
+            try await store.record(mark(true, 5))
+            try await sync.addMarkedMessages(now: after(5))
+            #expect(try await todos(store).map(\.status) == [.snoozed])
+        }
+    }
+
+    @Test func aGapInTheSnoozedListAlsoNeedsTwoLooks() async throws {
+        try await with { store, slack, sync in
+            slack.state.withLock { $0.todos = [.init(id: "Td1", title: "A")] }
+            _ = try await sync.syncTodos(now: now)
+            slack.state.withLock { state in
+                state.pageSize = 1
+                state.todos = ["Td2", "Td3"].map { .init(id: $0, title: $0, status: "snoozed") }
+            }
+            _ = try await sync.syncTodos(now: after(60))
+            #expect(try await todos(store).map(\.status) == [.open])
+        }
+    }
+
+    @Test func aStaleListDoesNotCloseAFreshlyReopenedTodo() async throws {
+        try await with { store, slack, sync in
+            slack.state.withLock { $0.todos = [.init(id: "Td1", title: "A")] }
+            _ = try await sync.syncTodos(now: now)
+            let id = try #require(try await todos(store).first?.id)
+            try await store.complete(id, now: now)
+            try await sync.sendChanges(now: after(11))
+            try await store.reopen(id, now: after(200))
+            try await sync.sendChanges(now: after(211))
+            slack.state.withLock { $0.todos[0].status = "completed" }
+            _ = try await sync.syncTodos(now: after(215))
+            #expect(try await todos(store).map(\.status) == [.open])
+        }
+    }
+
     @Test func aLargeWorkspaceStaysFast() async throws {
         try await with { store, slack, sync in
             let keys = (1...3000).map { SlackMarkKey(channel: "C1", ts: "\($0).1", emoji: "pushpin") }

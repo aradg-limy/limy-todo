@@ -28,7 +28,7 @@ final class SlackConnector {
     private(set) var hasTodos = true
     private(set) var workspace: String?
     private(set) var lastSuccess: Date?
-    private(set) var failingSince: Date? { didSet { if failingSince == nil { isOverdue = false } } }
+    private(set) var failingSince: SuspendingClock.Instant? { didSet { if failingSince == nil { isOverdue = false } } }
     private(set) var isOverdue = false
     private(set) var needsAppToken = false
     private(set) var connectProblem: String?
@@ -142,7 +142,7 @@ final class SlackConnector {
             appDraft = ""
             begin(new)
         } catch {
-            state = before
+            if state == .connecting { state = before }
             connectProblem = switch error {
             case ConnectError.refused(let reason): reason
             case is KeychainError: "The tokens couldn't be saved in the Keychain."
@@ -366,7 +366,7 @@ final class SlackConnector {
 
     private func failed(_ problem: String) {
         if failingSince == nil { failingSince = .now }
-        if let failingSince, Date.now.timeIntervalSince(failingSince) > patience { isOverdue = true }
+        if let failingSince, failingSince.duration(to: .now) > .seconds(patience) { isOverdue = true }
         if needsAttention, !hasWarned {
             hasWarned = true
             onTrouble?(problem)

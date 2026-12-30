@@ -11,7 +11,7 @@ final class LinearConnector {
 
     private(set) var state = State.off
     private(set) var lastSuccess: Date?
-    private(set) var failingSince: Date? { didSet { if failingSince == nil { isOverdue = false } } }
+    private(set) var failingSince: SuspendingClock.Instant? { didSet { if failingSince == nil { isOverdue = false } } }
     private(set) var isOverdue = false
     private(set) var connectProblem: String?
     var keyDraft = ""
@@ -90,7 +90,7 @@ final class LinearConnector {
             keyDraft = ""
             begin(key: key)
         } catch {
-            state = before
+            if state == .connecting { state = before }
             connectProblem = switch error {
             case LinearError.unauthorized: "Linear didn't accept this key."
             case is KeychainError: "The key couldn't be saved in the Keychain."
@@ -216,7 +216,7 @@ final class LinearConnector {
 
     private func failed(_ problem: String) {
         if failingSince == nil { failingSince = .now }
-        if let failingSince, Date.now.timeIntervalSince(failingSince) > 1800 { isOverdue = true }
+        if let failingSince, failingSince.duration(to: .now) > .seconds(1800) { isOverdue = true }
         if needsAttention, !hasWarned {
             hasWarned = true
             onTrouble?(problem)

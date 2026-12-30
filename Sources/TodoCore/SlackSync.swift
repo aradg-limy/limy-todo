@@ -11,6 +11,11 @@ public struct SlackSync: Sendable {
         "feature_not_enabled", "missing_scope", "unknown_method", "not_allowed_token_type",
     ]
 
+    private static let missingErrors: Set<String> = ["todo_not_found", "invalid_todo_id"]
+    private static let unsentErrors: Set<URLError.Code> = [
+        .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost,
+    ]
+
     let client: SlackClient
     let store: TodoStore
     let me: String
@@ -97,19 +102,23 @@ public struct SlackSync: Sendable {
             do {
                 try await client.setTodo(change.ref, isDone: change.goal == .done)
                 try await store.finishSlack(change, now: now)
-            } catch SlackError.failed("todo_not_found"), SlackError.failed("invalid_todo_id") {
+            } catch SlackError.failed(let problem)
+                where change.goal == .done && Self.missingErrors.contains(problem) {
                 try await store.finishSlack(change, now: now)
             } catch let error as SlackError where error.isTemporary {
                 try await store.postponeSlack(
                     change, until: now.addingTimeInterval(60), attempts: change.attempts)
             } catch SlackError.failed(let problem) {
-                let isFinal = Self.unavailableErrors.contains(problem) || problem.hasSuffix("not_editable")
+                let isMissing = Self.missingErrors.contains(problem)
+                let isFinal = isMissing || Self.unavailableErrors.contains(problem)
+                    || problem.hasSuffix("not_editable")
                 guard isFinal || change.attempts + 1 >= Self.allowedAttempts else {
                     try await store.postponeSlack(
                         change, until: now.addingTimeInterval(30), attempts: change.attempts + 1)
                     continue
                 }
-                let reason = isFinal ? "Slack doesn't allow changing this to-do from here."
+                let reason = isMissing ? "This to-do no longer exists in Slack."
+                    : isFinal ? "Slack doesn't allow changing this to-do from here."
                     : "Slack didn't accept the change."
                 if try await store.refuseSlack(change, reason: reason, now: now) {
                     let action = change.goal == .done ? "wasn't marked done" : "wasn't reopened"
@@ -118,7 +127,11 @@ public struct SlackSync: Sendable {
             } catch SlackError.unexpectedAnswer {
                 try await store.postponeSlack(
                     change, until: now.addingTimeInterval(60), attempts: change.attempts)
+            } catch let error as URLError where Self.unsentErrors.contains(error.code) {
+                try await store.forgetSlackSending(change)
+                throw error
             } catch SlackError.rateLimited(let seconds) {
+                try await store.forgetSlackSending(change)
                 try await store.postponeSlack(
                     change, until: now.addingTimeInterval(seconds), attempts: change.attempts)
                 throw SlackError.rateLimited(seconds: seconds)
